@@ -8,11 +8,12 @@ en le justifiant, et chaque retour « rendu pas assez bon » fait monter d'un cr
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from typing import Any
 
-from .settings import load_models
+from .settings import get_settings, load_models
 
 
 class RoutingError(Exception):
@@ -197,7 +198,40 @@ def provider_has_key(key: str) -> bool:
         not env_any or any(os.environ.get(e, "").strip() for e in env_any))
 
 
+_PROVIDERS_CACHE: dict[str, Any] = {"sig": None, "value": None, "computed": 0}
+
+
+def _providers_signature() -> tuple:
+    """Tout ce qui change l'état des fournisseurs : le fichier de config, les clés présentes dans
+    l'environnement, la désactivation, le mode simulation. Un changement de clé s'y voit aussitôt."""
+    import os
+    from . import provider_keys
+    cfg = models_cfg()
+    try:
+        mtime = get_settings().models_path.stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    names = sorted(provider_keys.managed_names() | {"RIOT_FAL_MOCK"})
+    env = tuple(os.environ.get(n, "") for n in names)
+    # les fonctions et la liste sont comparées par identité : un test qui les remplace invalide le cache
+    return (id(cfg), mtime, env, id(provider_has_key), id(_forced_simulation), frozenset(IMPLEMENTED_PROVIDERS))
+
+
 def providers() -> list[dict[str, Any]]:
+    """Même résultat que `_compute_providers`, calculé une seule fois tant que la signature ne bouge pas
+    (la régie l'appelait environ 900 fois pour une seule requête)."""
+    sig = _providers_signature()
+    if _PROVIDERS_CACHE["sig"] != sig:
+        _PROVIDERS_CACHE.update(sig=sig, value=_compute_providers(), computed=_PROVIDERS_CACHE["computed"] + 1)
+    return copy.deepcopy(_PROVIDERS_CACHE["value"])
+
+
+def provider_is_free(key: str) -> bool:
+    """Gratuit seulement si models.yaml le déclare (`free: true`) : aucune facture possible chez lui."""
+    return bool(((models_cfg().get("providers") or {}).get(key) or {}).get("free") is True)
+
+
+def _compute_providers() -> list[dict[str, Any]]:
     from . import provider_keys
     """État de chaque fournisseur : branché dans le code, clés présentes, utilisable.
 
