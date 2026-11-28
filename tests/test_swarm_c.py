@@ -127,7 +127,7 @@ def test_navigation_et_libelles(studio):
         assert old not in html
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     for label in ("Équipe", "Services connectés", "Aperçu image", "Décors et objets", "Notes et morceau",
-                  "Générer · ", "Annuler", "La régie ne répond pas", "Archive (ancien parcours)"):
+                  "Générer · ", "Annuler", "La régie ne répond pas", "Plans et visuels"):
         assert label in js
     for old in ("Ne pas lancer", "Lancer · gratuit", "Visuel draft"):
         assert old not in js

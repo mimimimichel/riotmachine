@@ -83,7 +83,7 @@ async function showConso() {
    #/clip/<slug>/tournage/d/<id>     : dérushage d'une séquence, plan par plan                                     */
 
 const FORM_LABEL = { single: "un plan", multi: "plans groupés", continuous: "prise continue" };
-const REF_STATUS = { accepted: ["acceptée", "done"], untested: ["pas encore vérifiée", "wait"], refused_in: ["refusée à l'entrée", "failed"],
+const REF_STATUS = { accepted: ["acceptée", "done"], untested: ["jamais essayée", "wait"], refused_in: ["refusée à l'entrée", "failed"],
   refused_out: ["vidéo refusée en sortie", "failed"] };
 function usd(n) { return money(n); }   // un seul format des montants : celui de app.js (« 1,92 $ »)
 const secs = (n) => `${(+n).toFixed(1).replace(".", ",")} s`;
@@ -104,7 +104,91 @@ async function loadTournage(clip) {
     if (r.sub === "s" && r.id) await renderSequence(box, clip, r.id);
     else if (r.sub === "d" && r.id && typeof renderDerush === "function") await renderDerush(box, clip, r.id);
     else await renderSequences(box, clip);
-  } catch (e) { box.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+  } catch (e) {
+    const gone = /404|introuvable|not found/i.test(e.message) && r.id;
+    box.innerHTML = `<p class="empty">${gone ? "Cette séquence n'existe pas dans ce clip." : esc(e.message)} <a href="#/clip/${encodeURIComponent(clip.slug)}/tournage">Revenir aux séquences</a></p>`;
+  }
+}
+
+/* ---------- Montage : lecteur du dernier montage, son état et sa mise à jour ----------
+   La donnée vient du champ « montage » de l'onglet Tournage, ou de GET /api/clips/<slug>/montage (même forme). */
+
+/* accepte les deux formes : {path, running, stale, built_at} (page dérushage) et {url, state_key, ...} (onglet Tournage) */
+function normMontage(m) {
+  if (!m) return null;
+  const k = m.state_key;
+  return { ...m, path: m.path || m.url || null, running: m.running === true || k === "running",
+    stale: !!(m.stale || k === "stale"), error: m.error || null };
+}
+
+function montageInner(m, always, title) {
+  m = normMontage(m);
+  const has = !!(m && (m.path || m.running));
+  if (!has && !always) return "";
+  m = m || {};
+  const stale = !m.running && !!(m.stale || m.outdated || m.to_update);
+  const [lab, cls] = m.running ? ["en cours", "work"] : !m.path ? ["pas encore monté", "wait"] : stale ? ["à mettre à jour", "review"] : ["prêt", "done"];
+  const kept = +m.kept || 0;
+  return `<div class="row"><h2>${esc(title || "Dernier montage")}</h2>${pill(lab, cls)}<span class="spacer"></span>
+      <button class="btn small go" data-mbuild ${m.running ? "disabled" : ""}>${m.running ? "Montage en cours…" : "Mettre à jour le montage"}</button></div>
+    ${m.error ? `<p class="alert bad">${esc(m.error)}</p>` : ""}
+    ${m.path ? `<video controls playsinline preload="metadata" src="${String(m.path).startsWith("/") ? m.path : media(m.path)}?t=${encodeURIComponent(m.built_at || "")}" style="width:100%"></video>
+      <p class="hint">${kept} plan${kept > 1 ? "s" : ""} gardé${kept > 1 ? "s" : ""} sur ${+m.shots || 0} ; les autres sont des cartons. ${stale ? "Une décision est arrivée depuis ce montage : mets-le à jour." : "Le montage suit chaque décision."}</p>`
+      : `<p class="hint">${m.running ? "Le montage se prépare, il apparaît dans une à deux minutes." : "Pas encore de montage."}</p>`}`;
+}
+
+/* relit l'état du montage tant qu'il tourne, et redessine la section sur place */
+async function watchMontage(sec, slug, always, title, first) {
+  if (first) await new Promise((r) => setTimeout(r, 2000));
+  for (let i = 0; i < 40; i++) {
+    if (!document.body.contains(sec)) return;
+    let st;
+    try { st = await api(`/api/clips/${encodeURIComponent(slug)}/montage`); } catch (e) { return; }
+    sec.innerHTML = montageInner(st, always, title); bindMontage(sec, slug, always, title);
+    if (!st.running) return;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+function bindMontage(sec, slug, always, title) {
+  const mb = sec.querySelector("[data-mbuild]");
+  if (!mb) return;
+  mb.addEventListener("click", async () => {
+    mb.disabled = true; mb.textContent = "Montage en cours…";
+    try { await api(`/api/clips/${encodeURIComponent(slug)}/montage`, { json: {} }); toast("Montage lancé en tâche de fond"); }
+    catch (e) { toast(e.message, "err"); mb.disabled = false; mb.textContent = "Mettre à jour le montage"; return; }
+    watchMontage(sec, slug, always, title, true);
+  });
+}
+
+/* en tête de l'onglet Tournage : le montage, s'il existe */
+async function mountMontageHead(box, clip, fromTab) {
+  let m = fromTab;
+  if (!m) { try { m = await api(`/api/clips/${encodeURIComponent(clip.slug)}/montage`); } catch (e) { m = null; } }
+  const html = montageInner(m, false);
+  if (!html) return;
+  const sec = document.createElement("section");
+  sec.className = "panel stack montagebox"; sec.id = "montagehead"; sec.innerHTML = html;
+  box.prepend(sec);
+  bindMontage(sec, clip.slug, false);
+  if (m && m.running) watchMontage(sec, clip.slug, false, undefined, false);
+}
+
+/* bandeau des zones à résoudre : trous ou plans abandonnés, avec la phrase du serveur */
+function zonesBanner(zones, blocked) {
+  const zs = (zones || []).filter((z) => z && z.text);
+  if (!zs.length) return "";
+  return `<div class="alert warn zonesbar"><b>${zs.length > 1 ? "Zones à résoudre" : "Zone à résoudre"}</b>
+    <ul>${zs.map((z) => `<li>${esc(z.text)}</li>`).join("")}</ul>
+    ${blocked && blocked.length ? `<p class="hint">Les plans ${esc(frList(blocked.map(String)))} ne se tournent pas tant que la zone reste ouverte.</p>` : ""}</div>`;
+}
+
+function strayNotice(box, clip, seq) {
+  if (seq && seq.clip_slug && seq.clip_slug !== clip.slug) {
+    box.innerHTML = `<p class="empty">Cette séquence n'appartient pas à ce clip. <a href="#/clip/${encodeURIComponent(clip.slug)}/tournage">Revenir aux séquences</a></p>`;
+    return true;
+  }
+  return false;
 }
 
 function impactList(lines) {
@@ -124,7 +208,7 @@ function proposalRows(pr) {
 async function renderSequences(box, clip) {
   const d = await api(`/api/clips/${encodeURIComponent(clip.slug)}/sequences`);
   const base = `#/clip/${encodeURIComponent(clip.slug)}/tournage`;
-  const res = Object.values(d.reserves || {}).map((r) => `${esc(r.label)} : ${usd(r.remaining)} restants${r.expires_soon ? " ⚠ expire bientôt" : ""}`).join(" · ");
+  const res = Object.values(d.reserves || {}).map((r) => `${esc(r.label)} : ${usd(r.remaining)} restants${r.expires_soon ? " (expire bientôt)" : ""}`).join(" · ");
   const opts = d.sequences.map((s) => `<option value="${s.id}">${s.num}. ${esc(s.name)}</option>`).join("");
   const badge = (b) => { const a = (b || "").split(" · "); return a.length >= 4 ? a.slice(1).join(" · ") : b; };   // le profil technique ne s'affiche plus
   box.innerHTML = `
@@ -132,6 +216,7 @@ async function renderSequences(box, clip) {
       <p class="hint">Une séquence réunit les plans tournés au même endroit, au même moment, dans la même tenue. La machine calcule pour chacune
         comment elle la tournerait, avec quel modèle et pour combien. Rien ne part sans ton accord sur la page de la séquence.
         Seuls les plans des blocs validés se tournent.</p>
+      ${zonesBanner(d.zones)}
       <div class="row"><label>Qualité du clip
         <select id="t-quality"><option value="brouillon" ${d.quality === "brouillon" ? "selected" : ""}>Brouillon (résolution la plus basse)</option>
         <option value="final" ${d.quality === "final" ? "selected" : ""}>Final (1080p ou plus)</option></select></label>
@@ -146,7 +231,7 @@ async function renderSequences(box, clip) {
           <div class="row"><h2>${s.num}. ${esc(s.name)}</h2><span class="spacer"></span>
             <a class="btn small go" href="${base}/s/${s.id}">Plan de tournage</a></div>
           <p class="mono seqbadge ${s.blocking ? "warn" : ""}">${esc(badge(s.badge))}</p>
-          ${s.waiting_blocks.length ? `<p class="hint">Plans des blocs ${s.waiting_blocks.join(", ")} : attendent la validation de leur bloc.</p>` : ""}
+          ${s.waiting_blocks.length ? `<p class="hint seqwait">${s.waiting_blocks.length > 1 ? "Des plans des blocs" : "Des plans du bloc"} ${esc(frList(s.waiting_blocks.map(String)))} attendent que tu valides ${s.waiting_blocks.length > 1 ? "ces blocs" : "ce bloc"} dans l'onglet Découpage.</p>` : ""}
           <ul class="seqshots">${s.shots.map((x) => `<li class="${x.shootable ? "" : "dim"}">
               <label><input type="checkbox" data-pick="${x.id}"> <b>${x.num}</b> <span class="mono">${tc(x.t_start)}–${tc(x.t_end)}</span>
               ${esc((x.description || "").slice(0, 110))}${(x.description || "").length > 110 ? "…" : ""}</label></li>`).join("")}</ul>
@@ -207,6 +292,7 @@ async function renderSequences(box, clip) {
     b.disabled = false;
   });
   syncBar();
+  await mountMontageHead(box, clip, d.montage);
 }
 
 function refChip(r, sel) {
@@ -216,30 +302,20 @@ function refChip(r, sel) {
       <img src="${media(r.path)}" alt="" loading="lazy"><span>${esc(r.label)}</span>${pill(lab, cls)}</label>`;
 }
 
-/* Les trois choix proposés : « choices » de la réponse si présent, sinon calculés depuis le plan courant et les alternatives. */
+/* Les choix proposés : ceux du serveur, avec ses libellés et son choix recommandé.
+   Sans « choices » dans la réponse, on liste le plan courant et les offres utilisables sous le nom de leur modèle. */
 function offerChoices(v) {
   const p = v.plan;
-  const NAMES = ["Économique", "Équilibré", "Meilleure qualité"];
-  const norm = (c) => ({ offer: c.offer || c.offre, label: c.label || c.titre || c.name || "", offer_label: c.offer_label || c.offer_name || "",
-    total_usd: c.total_usd ?? c.total ?? 0, funding_label: c.funding_label || c.financement || "", takes: c.takes ?? c.prises ?? 0,
-    impact: c.impact || [], usable: c.usable !== false });
-  let list;
-  if (Array.isArray(v.choices) && v.choices.length) list = v.choices.map(norm);
-  else {
-    const cur = { offer: p.offer, label: "", offer_label: p.offer_label, total_usd: p.total_usd, funding_label: p.funding_label, takes: p.takes.length, impact: [], usable: true };
-    const pool = [cur, ...v.alternatives.filter((a) => a.usable && !a.blocking).map((a) => norm({ ...a, offer_label: a.label, label: "" }))];
-    const byRank = pool.slice().sort((a, b) => (a.offer === v.recommended ? -1 : b.offer === v.recommended ? 1 : pool.indexOf(a) - pool.indexOf(b)));
-    const best = byRank[0], cheap = pool.slice().sort((a, b) => a.total_usd - b.total_usd)[0];
-    const rest = byRank.filter((x) => x !== best && x !== cheap);
-    const mid = rest.length ? rest[Math.floor((rest.length - 1) / 2)] : null;
-    list = [cheap, mid, best].filter((x, i, a) => x && a.indexOf(x) === i);
-    list.forEach((x) => { x.label = x === cheap && x === best ? "Économique" : x === cheap ? "Économique" : x === best ? "Meilleure qualité" : "Équilibré"; });
-    // l'offre courante garde l'impact vide ; les autres portent celui des alternatives
-    list.forEach((x) => { const a = v.alternatives.find((y) => y.offer === x.offer); if (a) x.impact = a.impact || []; });
-  }
-  list = list.slice(0, 3);
-  list.forEach((c, i) => { if (!c.label) c.label = NAMES[list.length === 3 ? i : list.length === 2 ? [0, 2][i] : 1]; });
-  return list;
+  const norm = (c) => ({ offer: c.offer || c.offre, label: c.label || c.titre || c.name || "", also_labels: c.also_labels || [],
+    offer_label: c.offer_label || c.offer_name || "", total_usd: c.total_usd ?? c.total ?? 0, funding_label: c.funding_label || c.financement || "",
+    takes: c.takes ?? c.prises ?? 0, impact: c.impact || [], usable: c.usable !== false, current: c.current,
+    recommended: c.recommended === true, apply: c.apply || null, resolution: c.resolution || null });
+  if (Array.isArray(v.choices) && v.choices.length) return v.choices.map(norm);
+  const cur = { offer: p.offer, label: p.offer_label, offer_label: "", total_usd: p.total_usd, funding_label: p.funding_label,
+    takes: p.takes.length, impact: [], usable: true, current: true, recommended: p.offer === v.recommended, also_labels: [] };
+  const others = (v.alternatives || []).filter((a) => a.usable && !a.blocking && a.offer !== p.offer)
+    .map((a) => norm({ ...a, label: a.label, offer_label: "", recommended: a.offer === v.recommended || a.recommended === true }));
+  return [cur, ...others].slice(0, 3);
 }
 
 /* Un bandeau d'alerte porte son action : lien direct vers la fiche concernée. Le texte technique est raccourci. */
@@ -251,7 +327,7 @@ function gapHtml(g, v, clip) {
     for (const l of v.looks || []) if (l.options.some((o) => o.name === m[1])) ch = l.character;
     ch = ch || (v.looks || [])[0]?.character;
     const link = ch ? `<a class="btn small" href="#/personnages/${encodeURIComponent(ch)}">Ouvrir la fiche de la tenue et créer la feuille</a>` : "";
-    return `<div class="alert warn alertact"><span>${esc(first)} La création de la feuille passe par ton accord dans Décisions.</span>${link}</div>`;
+    return `<div class="alert warn alertact"><span>${esc(first)} La machine crée la feuille de cette tenue quand tu l'accordes dans l'onglet Décisions.</span>${link}</div>`;
   }
   if (g.includes("plusieurs tenues")) return `<div class="alert warn alertact"><span>${esc(g.replace(", ci-dessous", ""))}</span><a class="btn small" href="#s-looks" data-goto="s-looks">Choisir la tenue</a></div>`;
   if (g.includes("image de référence")) return `<div class="alert warn alertact"><span>${esc(g)}</span><a class="btn small" href="#/clip/${encodeURIComponent(clip.slug)}/decors">Ouvrir les décors et objets</a></div>`;
@@ -259,9 +335,10 @@ function gapHtml(g, v, clip) {
 }
 
 async function renderSequence(box, clip, id) {
-  const v = await api(`/api/sequences/${id}`);
+  const v = await api(`/api/sequences/${id}?clip=${encodeURIComponent(clip.slug)}`);
   const s = v.sequence, p = v.plan;
   const base = `#/clip/${encodeURIComponent(clip.slug)}/tournage`;
+  if (strayNotice(box, clip, s)) return;
   const save = async (json, msg) => {
     try { await api(`/api/sequences/${id}`, { json }); toast(msg || "Enregistré"); await renderSequence(box, clip, id); }
     catch (e) { toast(e.message, "err"); }
@@ -279,8 +356,8 @@ async function renderSequence(box, clip, id) {
         ? `<p>${esc(l.name)} : <b>${esc(l.options[0].name)}</b> <span class="hint">(sa seule tenue, portée dans tous ses plans)</span></p>`
         : `<label>${esc(l.name)} dans cette séquence
             <select data-seqlook="${esc(l.character)}"><option value="">à choisir</option>${l.options.map((o) => `<option value="${esc(o.slug)}" ${l.sequence === o.slug ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>`).join("")}
-      ${multi.length ? `<p class="hint">Un plan peut porter une autre tenue : ouvre le plan plus bas.</p>` : ""}</section>` : "";
-  const frNote = (o) => (Array.isArray(o && o.fr_fields) && o.fr_fields.length ? `<p class="hint">Champs décrits en français, ils seront traduits : ${esc(o.fr_fields.join(", "))}.</p>` : "");
+      ${multi.length ? `<p class="hint">Un plan peut porter une autre tenue : ouvre ce plan plus bas dans la liste.</p>` : ""}</section>` : "";
+  const frNote = (o) => (Array.isArray(o && o.fr_fields) && o.fr_fields.length ? `<p class="hint">Ces champs sont écrits en français, la machine les traduit pour le fournisseur : ${esc(o.fr_fields.join(", "))}.</p>` : "");
   const shotRow = (x, idx) => {
     const prev = idx > 0 ? shootable[idx - 1] : null;
     const sameAxe = !!(prev && x.axe && prev.axe === x.axe);
@@ -288,10 +365,10 @@ async function renderSequence(box, clip, id) {
         <select data-look="${x.id}" data-char="${esc(l.character)}"><option value="">celle de la séquence${l.sequence ? ` (${esc(lookName(l.character, l.sequence))})` : ""}</option>${l.options.map((o) => `<option value="${esc(o.slug)}" ${x.looks && x.looks[l.character] === o.slug ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>`).join("");
     return `<details class="shotv3" ${x.traps && x.traps.length ? "open" : ""}><summary><b>Plan ${x.num}</b> <span class="mono">${tc(x.t_start)}–${tc(x.t_end)} · ${secs(x.t_end - x.t_start)}</span>
         ${x.shootable ? "" : `<span class="hint">bloc ${x.block_num} pas encore validé</span>`}
-        ${x.traps && x.traps.length ? `<span class="pill failed">Mots risqués, le fournisseur peut refuser : ${esc(x.traps.join(", "))}</span>` : ""}</summary>
+        ${x.traps && x.traps.length ? `<span class="pill failed">Le fournisseur peut refuser ce plan à cause de ces mots : ${esc(x.traps.join(", "))}</span>` : ""}</summary>
       <p class="michael-words">${esc(x.script || x.description)}</p>
       <div class="stack checks">
-        <label class="check"><input type="checkbox" data-jeu="${x.id}" data-chars="${(x.characters || []).length}" ${x.jeu === "porteur" ? "checked" : ""}> Plan de jeu d'acteur (tourné seul)</label>
+        <label class="check"><input type="checkbox" data-jeu="${x.id}" data-chars="${(x.characters || []).length}" ${x.jeu === "porteur" ? "checked" : ""}> Plan où un acteur joue : la machine le tourne seul, sans le grouper avec d'autres plans</label>
         ${prev ? `<label class="check"><input type="checkbox" data-axe="${x.id}" data-prev="${prev.id}" data-prevaxe="${esc(prev.axe || "")}" ${sameAxe ? "checked" : ""}> Même caméra que le plan précédent (prise continue)</label>` : ""}
         ${lookSel}
       </div>
@@ -319,7 +396,7 @@ async function renderSequence(box, clip, id) {
       <details class="tech"><summary>Détails techniques</summary>
         <ul class="takeshots">${t.shots.map((w) => `<li><b>Plan ${w.num}</b> : extrait de ${secs(w.t_in)} à ${secs(w.t_out)} <span class="hint">(${secs(w.duration)} utiles)</span></li>`).join("")}</ul>
         ${t.refs ? `<div class="hint">Images envoyées : ${t.refs.map((r) => esc(r.label)).join(", ") || "aucune"}</div>` : ""}
-        ${t.prompt ? `<details><summary class="hint">Consigne envoyée${t.prompt.traps.length ? ` · ⚠ mots risqués : ${esc(t.prompt.traps.join(", "))}` : ""}</summary>
+        ${t.prompt ? `<details><summary class="hint">Consigne envoyée${t.prompt.traps.length ? ` · le fournisseur peut refuser ces mots : ${esc(t.prompt.traps.join(", "))}` : ""}</summary>
           <div class="promptblocks">${t.prompt.blocks.map((b) => `<p><span class="pill wait">${esc(b.block)} · ${esc(b.source)}</span> ${esc(b.text)}</p>`).join("")}</div>
           <pre class="mono prompt">${esc(t.prompt.text)}</pre><p class="hint">À éviter : ${esc(t.prompt.negative)}</p></details>` : ""}
         ${frNote(t)}
@@ -327,17 +404,23 @@ async function renderSequence(box, clip, id) {
     </section>`;
   };
   const blocked = p.blocking || !shootable.length;
+  // C5 : le bouton n'existe que s'il peut lancer quelque chose
+  const inFlight = shootable.length > 0 && shootable.every((x) => x.state === "en_tournage");
+  const nothingLeft = !p.takes.length || inFlight;
   const choices = offerChoices(v);
   const choiceCard = (c) => {
-    const cur = c.offer === p.offer;
-    return `<div class="choice ${cur ? "on" : ""}">
+    const cur = c.current !== undefined && c.current !== null ? !!c.current : c.offer === p.offer;
+    const apply = c.apply ? esc(JSON.stringify(c.apply)) : "";
+    return `<div class="choice ${cur ? "on" : ""} ${c.recommended ? "reco" : ""}">
       <div class="row"><b>${esc(c.label)}</b><span class="spacer"></span><span class="spend-cost">${usd(c.total_usd)}</span></div>
+      ${c.recommended ? `<span class="recomark">Recommandé par la machine pour cette séquence</span>` : ""}
+      ${c.also_labels && c.also_labels.length ? `<p class="hint">C'est aussi le choix « ${esc(c.also_labels.join(" » et « "))} ».</p>` : ""}
       <p class="hint">${esc(c.offer_label || "")}${c.offer_label ? " · " : ""}${c.takes} version${c.takes > 1 ? "s" : ""}${c.funding_label ? " · " + esc(c.funding_label) : ""}</p>
       ${impactList(c.impact)}
-      <button class="btn small ${cur ? "ghost" : ""}" ${cur ? "disabled" : `data-offer="${esc(c.offer)}"`}>${cur ? "Choix actuel" : "Choisir"}</button></div>`;
+      <button class="btn small ${cur ? "ghost" : ""}" ${cur ? "disabled" : `data-offer="${esc(c.offer)}" ${apply ? `data-apply="${apply}"` : ""}`}>${cur ? "Choix actuel" : "Choisir"}</button></div>`;
   };
   const optionRow = (a) => `<div class="spend-item">
-          <div class="row"><b>${esc(a.label)}</b><span class="hint">${a.takes} version${a.takes > 1 ? "s" : ""} · ${esc(a.funding_label || "")}${a.recommended ? " · meilleur choix" : ""}</span>
+          <div class="row"><b>${esc(a.label)}</b><span class="hint">${a.takes} version${a.takes > 1 ? "s" : ""} · ${esc(a.funding_label || "")}${a.recommended ? " · recommandé" : ""}</span>
             <span class="spacer"></span><span class="spend-cost">${usd(a.total_usd)}</span></div>
           <details><summary class="hint">Ce que ce changement implique</summary>${impactList(a.impact)}</details>
           <div class="row"><button class="btn small" data-offer="${esc(a.offer)}" ${a.usable ? "" : "disabled title=\"Fournisseur pas encore branché\""}>Passer sur ${esc(a.label)}</button></div>
@@ -345,11 +428,13 @@ async function renderSequence(box, clip, id) {
   box.innerHTML = `
     <div class="stack v3">
       <div class="row"><a class="btn small ghost" href="${base}">← Séquences</a><span class="spacer"></span>
-        <a class="btn small" href="${base}/d/${id}">Dérushage</a></div>
+        <a class="btn small" href="${base}/d/${id}">Voir les prises rentrées</a></div>
+      <h2 class="pagetitle">Plan de tournage</h2>
+      ${zonesBanner(v.zones, v.zones_blocked)}
       <section class="panel stack">
         <div class="row"><h2>${s.num}. </h2><input type="text" id="s-name" value="${esc(s.name)}" style="flex:1;font-size:1.1em"></div>
         <p class="hint">${shootable.length} plan${shootable.length > 1 ? "s" : ""} à tourner</p>
-        <label class="stack">Fiche de la séquence : lieu, heure, lumière, palette, figurants. Elle est injectée mot pour mot dans chaque prise.
+        <label class="stack">Fiche de la séquence : lieu, heure, lumière, palette, figurants. La machine la recopie mot pour mot dans chaque prise.
           <textarea id="s-fiche" rows="3" placeholder="Ex. Matin, soleil bas et chaud d'automne, ombres longues et douces, cour d'une vieille maison en pierre…">${esc(s.fiche || "")}</textarea></label>
         <div class="row"><button class="btn small" id="s-save">Enregistrer nom et fiche</button></div>
       </section>
@@ -357,11 +442,11 @@ async function renderSequence(box, clip, id) {
       ${looksPanel}
       <section class="panel stack">
         <div class="row"><h2>Comment la tourner</h2><span class="spacer"></span>
-          <span class="pill ${v.chosen_by_michael ? "review" : "done"}">${v.chosen_by_michael ? "choisi par toi" : "Meilleur choix"}</span></div>
+          <span class="pill ${v.chosen_by_michael ? "review" : "done"}">${v.chosen_by_michael ? "choisi par toi" : "choix de la machine"}</span></div>
         <p><b>${esc(p.offer_label)}</b> · ${p.takes.length} version${p.takes.length > 1 ? "s" : ""} · <b>${usd(p.total_usd)}</b> · ${esc(p.funding_label)}</p>
         ${p.warnings.map((w) => `<p class="alert ${w.level}">${esc(w.text)}</p>`).join("")}
         <div class="choices">${choices.map(choiceCard).join("")}</div>
-        ${v.chosen_by_michael ? `<button class="btn small ghost" id="s-reco">Revenir au meilleur choix</button>` : ""}
+        ${v.chosen_by_michael ? `<button class="btn small ghost" id="s-reco">Revenir au choix de la machine</button>` : ""}
         <details class="tech"><summary>Toutes les offres (${v.alternatives.length})</summary>
           ${v.alternatives.map(optionRow).join("")}</details>
         <details class="tech" id="s-tech"><summary>Détails techniques</summary>
@@ -376,7 +461,7 @@ async function renderSequence(box, clip, id) {
       </section>
       ${p.mode === "references" ? `<section class="panel stack"><h2>Références</h2>
         <p class="hint">Au plus ${v.max_refs} par prise chez ${esc(p.offer_label)}. Sans choix de ta part, la machine prend dans l'ordre : visage, tenue, image maîtresse, en pied, objet, décor.
-          Une image refusée par le fournisseur ne part jamais.</p>
+          Une image refusée par le fournisseur ne part jamais. Une image « jamais essayée » n'a pas encore été envoyée à ce fournisseur : il peut la refuser, la machine passe alors à la suivante.</p>
         <div class="refgrid">${v.refs.map((r) => refChip(r, r.selected)).join("") || `<p class="empty">Aucune image utilisable.</p>`}</div>
         <div class="row"><button class="btn small" id="s-refs">Garder ce choix</button>
           ${(s.options.refs || []).length ? `<button class="btn small ghost" id="s-refsauto">Laisser la machine choisir</button>` : ""}</div></section>` : ""}
@@ -386,9 +471,11 @@ async function renderSequence(box, clip, id) {
       <h2 class="section-title">Versions proposées</h2>
       ${p.takes.map(take).join("") || `<p class="empty">Aucun plan d'un bloc validé.</p>`}
       <section class="panel stack shootbar">
-        <div class="row"><b>Total ${usd(p.total_usd)}</b><span class="hint">${esc(p.funding_label)}${Object.values(v.reserves).map((r) => ` · ${esc(r.label)} : reste ${usd(r.remaining)}`).join("")}</span></div>
+        <div class="row"><b>Total ${usd(p.total_usd)}</b><span class="hint">${esc(p.funding_label)}${Object.values(v.reserves).filter((r) => !String(p.funding_label || "").includes(r.label)).map((r) => ` · ${esc(r.label)} : reste ${usd(r.remaining)}`).join("")}${Object.values(v.reserves).filter((r) => String(p.funding_label || "").includes(r.label)).map((r) => ` · reste ${usd(r.remaining)}`).join("")}</span></div>
+        ${nothingLeft && !blocked ? `<p class="hint">${inFlight ? "Les plans de cette séquence sont en cours de tournage. Attends leur retour, puis dérushe-les." : "Il n'y a plus de prise à tourner dans cette séquence."}
+          <a href="${base}/d/${id}">Voir les prises rentrées</a></p>` : ""}
         ${blocked ? `<p class="alert bad">Rien ne peut partir tant que les points en rouge ne sont pas réglés.</p>` : ""}
-        <button class="btn go" id="s-shoot" ${blocked ? "disabled" : ""} data-total="${p.total_usd}">Accorder et tourner · ${usd(p.total_usd)}</button>
+        ${nothingLeft ? "" : `<button class="btn go" id="s-shoot" ${blocked ? "disabled" : ""} data-total="${p.total_usd}">Accorder et tourner · ${usd(p.total_usd)}</button>`}
       </section>
     </div>`;
   box.querySelector("#s-save").addEventListener("click", () => save({ name: box.querySelector("#s-name").value, fiche: box.querySelector("#s-fiche").value }));
@@ -404,8 +491,16 @@ async function renderSequence(box, clip, id) {
   };
   box.querySelector("#s-mode").addEventListener("change", (e) => showImpact("mode", e.target.value, { mode: e.target.value }));
   box.querySelector("#s-res").addEventListener("change", (e) => showImpact("resolution", e.target.value, { resolution: e.target.value }));
-  box.querySelector("#s-reco")?.addEventListener("click", () => save({ clear_offer: true }, "Meilleur choix rétabli"));
-  box.querySelectorAll("[data-offer]").forEach((b) => b.addEventListener("click", () => save({ offer_key: b.dataset.offer }, "Offre changée : prises recalculées")));
+  box.querySelector("#s-reco")?.addEventListener("click", () => save({ clear_offer: true }, "Choix de la machine rétabli"));
+  box.querySelectorAll("[data-offer]").forEach((b) => b.addEventListener("click", async () => {
+    let ap = null;
+    try { ap = b.dataset.apply ? JSON.parse(b.dataset.apply) : null; } catch (e) { ap = null; }
+    if (ap && ap.resolution) {
+      try { await api(`/api/sequences/${id}`, { json: { offer_key: b.dataset.offer } }); } catch (e) { toast(e.message, "err"); return; }
+      return save({ options: { resolution: ap.resolution } }, "Offre changée : prises recalculées");
+    }
+    return save({ offer_key: b.dataset.offer }, "Offre changée : prises recalculées");
+  }));
   box.querySelector("#s-refs")?.addEventListener("click", () => save({ options: { refs: [...box.querySelectorAll("[data-ref]:checked")].map((c) => c.dataset.ref) } }, "Références gardées"));
   box.querySelector("#s-refsauto")?.addEventListener("click", () => save({ options: { refs: [] } }, "La machine choisit les références"));
   const attr = async (shot, json, msg, redraw = true) => {
@@ -432,7 +527,10 @@ async function renderSequence(box, clip, id) {
       toast(`Accordé : ${r.takes} prise${r.takes > 1 ? "s" : ""} partent (${usd(r.total_usd)})`);
       refreshSys();
       location.hash = `${base}/d/${id}`;
-    } catch (err) { toast(err.message, "err"); b.disabled = false; }
+    } catch (err) {
+      toast(err.message, "err"); b.disabled = false;
+      if (/déjà en cours/.test(err.message)) renderSequence(box, clip, id);   // l'écran était en retard : on le remet à jour
+    }
   });
 }
 
@@ -443,9 +541,12 @@ const TAKE_STATUS = { queued: ["accordée, part bientôt", "wait"], submitting: 
 
 const derushPick = {};
 
+let derushNotice = "";
+
 async function renderDerush(box, clip, id) {
-  const d = await api(`/api/sequences/${id}/derush`);
+  const d = await api(`/api/sequences/${id}/derush?clip=${encodeURIComponent(clip.slug)}`);
   const base = `#/clip/${encodeURIComponent(clip.slug)}/tournage`;
+  if (strayNotice(box, clip, d.sequence)) return;
   const motLabel = (k) => (d.motives.find((m) => m.key === k) || { label: k }).label;
   const mot = d.motives.map((m) => `<option value="${m.key}">${esc(m.label)}</option>`).join("");
   const nextOpts = (s, cur) => {
@@ -482,6 +583,8 @@ async function renderDerush(box, clip, id) {
         <select data-motive="${s.id}"><option value="">Pas de motif</option>${mot}</select></details>
       ${cur.verdict === "redo" ? `<p class="alert warn">À refaire${cur.motive ? ` (${esc(motLabel(cur.motive))})` : ""}${cur.note ? ` : ${esc(cur.note)}` : ""}. Il revient dans le plan de tournage avec son coût.</p>` : ""}
       ${nextOpts(s, cur)}` : "";
+    const abandon = s.state === "abandonne" ? "" : `<div class="abandon" data-ab="${s.id}">
+        <button class="btn small ghost danger" data-abandon="${s.id}">Impossible à tourner : abandonner ce plan</button></div>`;
     return `<section class="panel stack derushcard" id="ds-${s.id}">
       <div class="row"><h3>Plan ${s.num}</h3><span class="mono">${tc(s.t_start)}–${tc(s.t_end)} · ${secs(s.duration)}</span>
         <span class="spacer"></span>${pill(s.state_label, s.state === "garde" ? "done" : s.state === "a_derusher" ? "review" : s.state === "bloque" ? "failed" : "wait")}</div>
@@ -491,6 +594,7 @@ async function renderDerush(box, clip, id) {
       ${others.map((t) => { const [l, c] = TAKE_STATUS[t.status] || [t.status, "wait"];
         return `<div class="row">${pill(`Prise #${t.take_id} : ${l}`, c)}${t.error ? `<span class="hint">${esc(t.error)}</span>` : ""}
           ${["check", "failed", "blocked"].includes(t.status) ? `<span class="relaunch" data-rl="${t.take_id}" data-usd="${t.cost_usd || 0}"><button class="btn small" data-relaunch="${t.take_id}">Relancer · ${usd(t.cost_usd || 0)}</button></span>` : ""}</div>`; }).join("")}
+      ${abandon}
     </section>`;
   };
   const m = await api(`/api/clips/${encodeURIComponent(clip.slug)}/montage`);
@@ -498,17 +602,14 @@ async function renderDerush(box, clip, id) {
     <div class="stack v3">
       <div class="row"><a class="btn small ghost" href="${base}/s/${id}">← Plan de tournage</a><span class="spacer"></span>
         <a class="btn small ghost" href="${base}">Séquences</a></div>
-      <h2>${esc(d.sequence.num + ". " + d.sequence.name)} · dérushage</h2>
+      <h2 class="pagetitle">Dérushage</h2>
+      <h3>${esc(d.sequence.num + ". " + d.sequence.name)}</h3>
+      ${derushNotice ? `<div class="alert info" role="status">${esc(derushNotice)}</div>` : ""}
+      ${zonesBanner(d.zones)}
       <p class="hint">Un plan à la fois, joué en boucle sur la musique à son timecode. Garder, refaire avec une remarque, ou régler le début et la vitesse :
         rien de tout cela ne dépense. Un plan à refaire revient dans le plan de tournage, avec son coût.</p>
       ${d.shots.map(shotCard).join("") || `<p class="empty">Aucun plan d'un bloc validé.</p>`}
-      <section class="panel stack" id="montagebox">
-        <div class="row"><h2>Montage des blocs validés</h2><span class="spacer"></span>
-          <button class="btn small go" id="m-build" ${m.running ? "disabled" : ""}>${m.running ? "Montage en cours…" : "Mettre à jour le montage"}</button></div>
-        ${m.error ? `<p class="alert bad">${esc(m.error)}</p>` : ""}
-        ${m.path ? `<video controls playsinline src="${media(m.path)}?t=${encodeURIComponent(m.built_at || "")}" style="width:100%"></video>
-          <p class="hint">${m.kept} plan${m.kept > 1 ? "s" : ""} gardé${m.kept > 1 ? "s" : ""} sur ${m.shots} ; les autres sont des cartons. Mis à jour à chaque décision.</p>` : `<p class="hint">Pas encore de montage.</p>`}
-      </section>
+      <section class="panel stack montagebox" id="montagebox">${montageInner(m, true, "Montage des blocs validés")}</section>
     </div>`;
   const song = d.song_path ? new Audio(media(d.song_path)) : null;
   box.querySelectorAll(".derushplayer").forEach((pl) => {
@@ -533,9 +634,35 @@ async function renderDerush(box, clip, id) {
     pl.querySelector("[data-savewin]").addEventListener("click", () => post(pl.dataset.take, pl.dataset.shot, { action: "window", t_in: get().tin, speed: get().sp }, "Fenêtre enregistrée"));
   });
 const post = async (take, shot, json, msg) => {
-    try { const r = await api(`/api/takes/${take}/shots/${shot}`, { json }); toast(r.next ? `${msg}. ${r.next}` : msg); song && song.pause(); await renderDerush(box, clip, id); }
-    catch (e) { toast(e.message, "err"); }
+    try {
+      const r = await api(`/api/takes/${take}/shots/${shot}`, { json });
+      derushNotice = "";
+      toast(r.next ? `${msg}. ${r.next}` : msg); song && song.pause(); await renderDerush(box, clip, id);
+      if (["keep", "redo"].includes(json.action)) {   // G4 : la carte prochaine étape et le montage suivent la décision
+        if (r.next) document.querySelectorAll("[data-nextbox]").forEach((b) => setNextBox(b, clip.slug, r.next)); else refreshNextBox(clip.slug);
+        const sec = document.getElementById("montagebox");
+        if (sec) watchMontage(sec, clip.slug, true, "Montage des blocs validés", true);
+      }
+    } catch (e) { toast(e.message, "err"); }
   };
+  box.querySelectorAll("[data-abandon]").forEach((b) => b.addEventListener("click", () => {
+    const wrap = b.closest("[data-ab]"), shot = b.dataset.abandon;
+    wrap.innerHTML = `<div class="stack actionbox"><b>Abandonner ce plan ?</b>
+      <p class="hint">Le plan sort du découpage. Le trou laissé devient une zone à résoudre. Tu peux le restaurer plus tard. Rien ne se dépense.</p>
+      <input type="text" data-abnote placeholder="Pourquoi il est impossible à tourner (facultatif)">
+      <div class="row"><button class="btn small danger" data-abyes>Oui, abandonner ce plan</button><button class="btn small ghost" data-abno>Non, le garder</button></div></div>`;
+    wrap.querySelector("[data-abno]").addEventListener("click", () => renderDerush(box, clip, id));
+    wrap.querySelector("[data-abyes]").addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api(`/api/shots/${shot}/abandon`, { json: { note: wrap.querySelector("[data-abnote]").value.trim() } });
+        derushNotice = r.zone_text || "Plan abandonné.";
+        toast(derushNotice);
+        await renderDerush(box, clip, id);
+        if (r.next) document.querySelectorAll("[data-nextbox]").forEach((b) => setNextBox(b, clip.slug, r.next)); else refreshNextBox(clip.slug);
+      } catch (err) { toast(err.message, "err"); e.currentTarget.disabled = false; }
+    });
+  }));
   box.querySelectorAll("[data-keep]").forEach((b) => b.addEventListener("click", () => { const [t, s] = b.dataset.keep.split(":"); post(t, s, { action: "keep" }, "Gardé"); }));
   box.querySelectorAll("[data-redo]").forEach((b) => b.addEventListener("click", () => {
     const [t, s] = b.dataset.redo.split(":");
@@ -564,16 +691,6 @@ const post = async (take, shot, json, msg) => {
       catch (err) { toast(err.message, "err"); e.currentTarget.disabled = false; }
     });
   }));
-  const mb = box.querySelector("#m-build");
-  mb.addEventListener("click", async () => {
-    mb.disabled = true; mb.textContent = "Montage en cours…";
-    try { await api(`/api/clips/${encodeURIComponent(clip.slug)}/montage`, { json: {} }); toast("Montage lancé en tâche de fond"); }
-    catch (e) { toast(e.message, "err"); mb.disabled = false; mb.textContent = "Mettre à jour le montage"; return; }
-    for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
-      if (!document.body.contains(mb)) return;
-      try { const st = await api(`/api/clips/${encodeURIComponent(clip.slug)}/montage`); if (!st.running) break; } catch (e) { break; }
-    }
-    if (document.body.contains(mb)) renderDerush(box, clip, id);
-  });
+  const msec = box.querySelector("#montagebox");
+  if (msec) { bindMontage(msec, clip.slug, true, "Montage des blocs validés"); if (m.running) watchMontage(msec, clip.slug, true, "Montage des blocs validés", false); }
 }
