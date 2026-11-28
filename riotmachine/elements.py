@@ -244,6 +244,11 @@ def launch_image(conn: sqlite3.Connection, element_id: int, state: str | None = 
     clip = db.get_clip(conn, e["clip_slug"])
     key, mcfg, cost = hd_model()
     from . import image_models
+    if model:
+        try:
+            image_models.forbid_google(model)
+        except image_models.ModelError as exc:
+            raise ProductionError(str(exc)) from exc
     if model and image_models.is_free(model):
         return _launch_free_hd(conn, e, state, prompt, model, clip)
     if model:

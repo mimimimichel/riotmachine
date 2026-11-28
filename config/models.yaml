@@ -132,11 +132,13 @@ providers:
     credits: {label: "crédits Google Cloud", usd: 300, start: "2026-10-29", expires: "2027-01-27"}
   huggingface:
     label: Hugging Face (gratuit)
+    free: true                # aucune facture possible : ses brouillons partent sans accord
     env: []
     env_optional: [HF_TOKEN]
     note: "Brouillons gratuits : FLUX.2 dev (plusieurs images) et FLUX.1 Kontext (une image), 30 à 40 s chacun. 2 min de calcul par jour sans compte (2 à 3 brouillons), 5 min avec un compte gratuit (HF_TOKEN, facultatif)."
   cloudflare:
     label: Cloudflare Workers AI (gratuit)
+    free: true                # aucune facture possible : ses brouillons partent sans accord
     env: [CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN]
     note: "Brouillons gratuits : FLUX.2 klein 9B (7 par jour), FLUX.2 dev (2 ou 3 par jour), klein 4B (une quarantaine). Enveloppe commune, renouvelée chaque jour. Plan gratuit sans carte."
   kling:

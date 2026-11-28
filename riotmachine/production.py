@@ -248,6 +248,85 @@ def _needs_approval(provider: str, cost: float, demo: bool, approved: bool) -> b
     return cost > float(cfg.get("auto_under_usd", 0) or 0)
 
 
+def _forbid_google_image(model_key: str) -> None:
+    """Crédits Google = vidéo seulement : aucun chemin d'image ne part chez Vertex ou Google."""
+    from . import image_models
+    try:
+        image_models.forbid_google(model_key)
+    except image_models.ModelError as exc:
+        raise ProductionError(str(exc)) from exc
+
+
+def _free_model_of(r: dict) -> str | None:
+    """Le modèle gratuit d'une demande de dépense, ou None si elle est payante."""
+    from . import image_models
+    mk = r.get("model_key") or ""
+    return mk if image_models.is_free(mk) else None
+
+
+def _free_quota_wait(conn: sqlite3.Connection, model: str) -> str | None:
+    """Texte lisible si le quota du jour de ce fournisseur gratuit est épuisé, sinon None."""
+    prov = model.split(":")[0]
+    out = quota_out(conn).get(prov)
+    if not out:
+        return None
+    label = (routing.models_cfg().get("providers") or {}).get(prov, {}).get("label", prov)
+    return f"Quota gratuit du jour épuisé chez {label} : la génération reprend demain, ou change de modèle gratuit."
+
+
+def _ensure_decided_by(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(spend_requests)")}
+    if "decided_by" not in cols:
+        conn.execute("ALTER TABLE spend_requests ADD COLUMN decided_by TEXT")
+
+
+def grant_free_spends(conn: sqlite3.Connection) -> int:
+    """Une demande gratuite en attente (brouillon d'un fournisseur déclaré gratuit) n'a pas à attendre Michael :
+    le code l'accorde (decided_by « code:gratuit ») et le worker la lance. Les demandes payantes restent en attente."""
+    pend = [dict(r) for r in conn.execute("SELECT * FROM spend_requests WHERE status='pending'").fetchall()]
+    ids, dups, seen = [], [], set()
+    for r in pend:
+        free = _free_model_of(r) if r["action"] in SPEND_MODEL_ARG else None
+        if not free:
+            continue
+        twin = (r["action"], r["shot_id"], r["character_slug"], r["label"], r["model_key"])
+        if twin in seen:   # même demande en double : une seule part, l'autre est écartée
+            dups.append(r["id"])
+            continue
+        seen.add(twin)
+        wait = _free_quota_wait(conn, free)
+        if wait:   # quota épuisé : la demande reste visible avec sa raison, Michael peut changer de modèle gratuit
+            if r["note"] != wait:
+                conn.execute("UPDATE spend_requests SET note=? WHERE id=?", (wait, r["id"]))
+                conn.commit()
+            continue
+        ids.append(r["id"])
+    if not ids:
+        return 0
+    with db.tx(conn):
+        _ensure_decided_by(conn)
+        for i in dups:
+            conn.execute("UPDATE spend_requests SET status='refused', decided_by='code:gratuit', decided_at=?, "
+                         "note='doublon d une demande gratuite déjà lancée' WHERE id=? AND status='pending'", (db.now(), i))
+        for i in ids:
+            conn.execute("UPDATE spend_requests SET status='approved', decided_by='code:gratuit', decided_at=?, "
+                         "note=COALESCE(note, 'accordée par le code : brouillon gratuit') WHERE id=? AND status='pending'",
+                         (db.now(), i))
+    return len(ids)
+
+
+def _wait_free_quota(conn: sqlite3.Connection, action: str, args: dict, dedupe: str, label: str, model: str,
+                     reason: str, *, detail: str = "", clip_slug: str | None = None,
+                     character_slug: str | None = None, shot_id: int | None = None) -> dict:
+    """Quota gratuit épuisé : la demande attend demain avec sa raison (le plan ne boucle pas). Elle reste visible
+    pour que Michael puisse passer sur un autre modèle gratuit ; le code l'accorde seul dès que le quota revient."""
+    res = _ask_spend(conn, action, args, dedupe, label, 0.0, {"provider": "gratuit"}, model, detail=detail,
+                     clip_slug=clip_slug, character_slug=character_slug, shot_id=shot_id)
+    conn.execute("UPDATE spend_requests SET note=? WHERE id=? AND status='pending'", (reason, res["spend_request"]))
+    conn.commit()
+    return {**res, "waiting": True, "message": reason}
+
+
 def _ask_spend(conn: sqlite3.Connection, action: str, args: dict, dedupe: str, label: str, cost: float,
                mcfg: dict, model_key: str, *, detail: str = "", clip_slug: str | None = None,
                character_slug: str | None = None, shot_id: int | None = None) -> dict:
@@ -278,6 +357,8 @@ def _hash(*parts: Any) -> str:
 
 
 def spend_requests(conn: sqlite3.Connection, status: str = "pending") -> list[dict]:
+    if status == "pending":
+        grant_free_spends(conn)   # les demandes gratuites déjà en base ne restent pas en attente
     rows = conn.execute("SELECT * FROM spend_requests WHERE status=? ORDER BY id", (status,)).fetchall()
     out = []
     for r in rows:
@@ -371,7 +452,15 @@ def run_approved_spend(conn: sqlite3.Connection) -> int:
     actions = {"image": launch_image, "image_hd": launch_image_hd, "canon_hd": launch_canon_hd,
                "character_asset": launch_character_asset, "element_image": elements.launch_image}
     done = 0
+    grant_free_spends(conn)
     for r in conn.execute("SELECT * FROM spend_requests WHERE status='approved' ORDER BY id").fetchall():
+        free = _free_model_of(dict(r))
+        wait = _free_quota_wait(conn, free) if free else None
+        if wait:   # quota gratuit épuisé : on ne boucle pas, la demande attend le lendemain
+            if r["note"] != wait:
+                conn.execute("UPDATE spend_requests SET note=? WHERE id=?", (wait, r["id"]))
+                conn.commit()
+            continue
         try:
             actions[r["action"]](conn, **json.loads(r["args"]), approved=True)
             conn.execute("UPDATE spend_requests SET status='done' WHERE id=?", (r["id"],))
@@ -399,6 +488,7 @@ def launch_character_asset(conn: sqlite3.Connection, slug: str, version: int, ki
             else image_models.default("personnage")
     if not model_key:
         raise ProductionError("Aucun modèle d'image branché (page Fournisseurs)")
+    _forbid_google_image(model_key)
     free_model = model_key if image_models.is_free(model_key) else None
     key = paid_key if free_model else model_key
     mcfg = routing.model(key)
@@ -417,13 +507,15 @@ def launch_character_asset(conn: sqlite3.Connection, slug: str, version: int, ki
         base_version = version if own_canon or not (ch and ch["canon_version"]) else ch["canon_version"]
         refs = character_refs(conn, slug, base_version, limit=int(mcfg.get("max_refs", 6)))
     if free_model:
-        if not approved:   # même gratuite, aucune génération sans l'accord de Michael
-            return _ask_spend(conn, "character_asset",
-                              {"slug": slug, "version": version, "kind": kind, "label": label, "prompt": prompt,
-                               "ref_paths": ref_paths, "model_key": free_model},
-                              _hash(slug, version, kind, label, prompt, ref_paths, free_model),
-                              f"{slug} v{version} : {kind} « {label} » ({image_models.get(free_model)['label']}, gratuit)",
-                              0.0, {"provider": "gratuit"}, free_model, detail=prompt, character_slug=slug)
+        # fournisseur déclaré gratuit dans models.yaml : aucune facture possible, le brouillon part sans accord
+        wait = None if approved else _free_quota_wait(conn, free_model)
+        if wait:
+            return _wait_free_quota(conn, "character_asset",
+                                    {"slug": slug, "version": version, "kind": kind, "label": label, "prompt": prompt,
+                                     "ref_paths": ref_paths, "model_key": free_model},
+                                    _hash(slug, version, kind, label, prompt, ref_paths, free_model),
+                                    f"{slug} v{version} : {kind} « {label} » ({image_models.get(free_model)['label']}, gratuit)",
+                                    free_model, wait, detail=prompt, character_slug=slug)
         return _launch_free_character(conn, v, kind, label, prompt, [p for p in refs if p.is_file()], free_model)
     image_urls = [fal.to_data_uri(p) for p in refs if p.is_file()]
     payload = routing.build_payload(mcfg, prompt=prompt, image_urls=image_urls, mode="final",
@@ -2069,6 +2161,7 @@ def launch_image(conn: sqlite3.Connection, shot_id: int, force: bool = False, ap
     model = model or image_models.default("visuel")
     if not model:
         raise ProductionError("Aucun modèle d'image branché (page Fournisseurs)")
+    _forbid_google_image(model)
     if not providers.simulated(routing.model(key).get("provider", "fal")) or image_models.is_free(model):
         try:
             minfo = image_models.check(model)
@@ -2113,13 +2206,14 @@ def launch_image(conn: sqlite3.Connection, shot_id: int, force: bool = False, ap
     el_text = with_style(el_text, clip)
     if free:
         n = variants_count(count, free=True)
-        if not approved:   # même gratuite, aucune génération sans l'accord de Michael
-            return _ask_spend(conn, "image", {"shot_id": shot_id, "force": force, "count": n, "model": model},
-                              _hash(shot_id, shot["image_prompt"], model, n),
-                              f"Plan {shot['num']} : visuel draft, {n} proposition{'s' if n > 1 else ''} "
-                              f"({minfo['label']}, gratuit)",
-                              0.0, {"provider": "gratuit"}, model, detail=shot["image_prompt"],
-                              clip_slug=clip["slug"], shot_id=shot_id)
+        # fournisseur déclaré gratuit dans models.yaml : aucune facture possible, le brouillon part sans accord
+        wait = None if approved else _free_quota_wait(conn, model)
+        if wait:
+            return _wait_free_quota(conn, "image", {"shot_id": shot_id, "force": force, "count": n, "model": model},
+                                    _hash(shot_id, shot["image_prompt"], model, n),
+                                    f"Plan {shot['num']} : visuel draft, {n} proposition{'s' if n > 1 else ''} "
+                                    f"({minfo['label']}, gratuit)",
+                                    model, wait, detail=shot["image_prompt"], clip_slug=clip["slug"], shot_id=shot_id)
         return _launch_free_image(conn, shot, shot["image_prompt"] + el_text, refs, clip, n, model)
     n = variants_count(count, free=False)
     image_urls = [fal.to_data_uri(p) for p in refs]

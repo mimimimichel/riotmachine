@@ -87,17 +87,14 @@ def test_depenses_dedoublonnees_titres_et_chiffres_nommes(studio):
     _spend(conn, "Plan 15 : visuel draft, 3 propositions (FLUX.2 klein 9B (Cloudflare), gratuit)", 15, dedupe="b")
     _spend(conn, "Plan 8 : visuel draft, 1 proposition (fal)", 8, est=1.92, model="flux-fal", dedupe="c")
     d = client.get("/api/decisions").json()
-    assert len(d["free"]) == 1 and d["free"][0]["ids"] and len(d["free"][0]["ids"]) == 2
-    assert "aperçu image" in d["free"][0]["label"] and "visuel draft" not in d["free"][0]["label"]
-    assert d["free"][0]["clip_title"] == "Le titre du clip"
+    # les brouillons gratuits n'attendent plus Michael : le code les accorde, le doublon est écarté
+    assert d["free"] == []
     assert len(d["paid"]) == 1 and d["to_commit_usd"] == 1.92
     ov = client.get("/api/overview").json()
-    assert ov["spend"]["free_n"] == 1 and ov["spend"]["paid_n"] == 1 and ov["spend"]["to_commit_usd"] == 1.92
-    # accord sur la ligne : le doublon ne part jamais, il est refusé
-    ids = d["free"][0]["ids"]
-    assert client.post("/api/spend/decide", json={"ids": ids, "decision": "approve"}).json()["ok"]
-    st = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM spend_requests WHERE shot_id=15")}
-    assert sorted(st.values()) == ["approved", "refused"]
+    assert ov["spend"]["free_n"] == 0 and ov["spend"]["paid_n"] == 1 and ov["spend"]["to_commit_usd"] == 1.92
+    st = {r["id"]: (r["status"], r["decided_by"]) for r in conn.execute(
+        "SELECT id, status, decided_by FROM spend_requests WHERE shot_id=15")}
+    assert sorted(st.values()) == [("approved", "code:gratuit"), ("refused", "code:gratuit")]
     assert client.get("/api/overview").json()["spend"]["free_n"] == 0
 
 
