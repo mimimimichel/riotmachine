@@ -42,7 +42,7 @@ def submit(model_cfg: dict, payload: dict, *, kind: str, label: str = "", second
            force_mock: bool = False) -> dict[str, str]:
     from .. import routing
     provider = model_cfg.get("provider", "fal")
-    if provider == "vertex" and kind == "image" and not simulated(provider):
+    if provider == "vertex" and (kind == "image" or model_cfg.get("kind") == "image"):
         # règle de Michael (30/10/2026) : les crédits Google Cloud sont réservés à la vidéo
         raise ProviderError("Les crédits Google Cloud sont réservés à la vidéo : aucune image ne part chez Google.")
     if not simulated(provider) and not routing.provider_has_key(provider):

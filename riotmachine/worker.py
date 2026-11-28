@@ -13,6 +13,7 @@ Il ne réfléchit pas : tout le jugement est fait par les agents Claude.
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import time
 import traceback
@@ -82,6 +83,60 @@ def run_automatic_steps(conn: sqlite3.Connection) -> int:
     return launched
 
 
+# --- Échecs passagers : relance sans agent (un passage /prod coûte des jetons Claude) -----------
+
+AUTO_RETRY_MAX = 2
+AUTO_RETRY_NOTE = "Relance automatique"
+_TRANSIENT_RE = re.compile(
+    r"time[- ]?out|timed out|délai|connection|connexion|\bconnect(?:error)?\b|réseau|network|temporar|temporaire|"
+    r"unavailable|indisponible|overloaded|surcharg|rate.?limit|\bquota\b|too many requests|reset by peer|"
+    r"\b(?:429|500|502|503|504)\b|\bhttp 5\d\d\b", re.IGNORECASE)
+# étapes que le worker relance seul ; l'étape « image » repasse par l'agent storyboard, donc par l'agent
+_AUTO_STEPS = ("image_hd", "draft", "final", "lipsync")
+
+
+def is_transient_error(msg: str) -> bool:
+    return bool(_TRANSIENT_RE.search(msg or ""))
+
+
+def auto_retry_failed(conn: sqlite3.Connection) -> int:
+    """Relance seul un plan en échec pour une erreur passagère NON facturée, au plus deux fois.
+    Jamais une génération potentiellement facturée : si un job est parti chez le fournisseur
+    (request_id connu), l'échec reste pour l'agent. Retourne le nombre de plans relancés."""
+    n = 0
+    for sh in db.rows(conn.execute("SELECT id, clip_slug, num, failed_step FROM shots WHERE status='failed' "
+                                   "AND deleted_at IS NULL ORDER BY id").fetchall()):
+        if sh["failed_step"] not in _AUTO_STEPS:
+            continue
+        done = conn.execute("SELECT COUNT(*) FROM shot_notes WHERE shot_id=? AND text LIKE ?",
+                            (sh["id"], AUTO_RETRY_NOTE + "%")).fetchone()[0]
+        if done >= AUTO_RETRY_MAX:
+            continue
+        note = conn.execute("SELECT text FROM shot_notes WHERE shot_id=? AND author='machine' AND text LIKE 'Échec%' "
+                            "ORDER BY id DESC LIMIT 1", (sh["id"],)).fetchone()
+        if not note or not is_transient_error(note["text"]):
+            continue
+        if not note["text"].startswith("Échec du lancement"):
+            # échec d'une génération : facturée peut-être si le fournisseur l'a reçue
+            a = conn.execute("SELECT id FROM assets WHERE shot_id=? AND status='failed' ORDER BY id DESC LIMIT 1",
+                             (sh["id"],)).fetchone()
+            job = conn.execute("SELECT request_id FROM jobs WHERE target_table='assets' AND target_id=? "
+                               "ORDER BY id DESC LIMIT 1", (a["id"],)).fetchone() if a else None
+            if not a or job is None or job["request_id"]:
+                continue
+        if sh["failed_step"] == "draft":
+            full = conn.execute("SELECT model_key, video_prompt FROM shots WHERE id=?", (sh["id"],)).fetchone()
+            if not (full["model_key"] and full["video_prompt"]):
+                continue   # retry_failed renverrait le plan au prompteur : c'est un travail d'agent
+        try:
+            production.retry_failed(conn, sh["id"])
+        except production.ProductionError:
+            continue
+        db.add_note(conn, sh["id"], "machine", f"{AUTO_RETRY_NOTE} {done + 1}/{AUTO_RETRY_MAX} : erreur passagère, rien n'a été facturé.")
+        n += 1
+    return n
+
+
 def notify_reviews(conn: sqlite3.Connection) -> None:
     for c in conn.execute("SELECT slug FROM clips WHERE stage IN ('decoupage_review','production')").fetchall():
         text = production.review_digest(conn, c["slug"])
@@ -137,6 +192,7 @@ def ask_agents(conn: sqlite3.Connection) -> list[str]:
 
 def wake_agents(conn: sqlite3.Connection) -> list[str]:
     """Dépose les demandes puis lance celles qui sont accordées. Retourne les clés lancées."""
+    auto_retry_failed(conn)   # les échecs passagers non facturés se relancent sans agent
     ask_agents(conn)
     return agents.launch_approved(conn)
 

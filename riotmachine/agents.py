@@ -73,10 +73,30 @@ def _today() -> str:
     return db.now()[:10]
 
 
+def _usd(x: float) -> str:
+    return f"{x:.2f}".replace(".", ",") + " $"
+
+
 def spent_today(conn: sqlite3.Connection) -> float:
-    r = conn.execute("SELECT COALESCE(SUM(COALESCE(cost_usd, est_usd, 0)),0) FROM agent_runs WHERE substr(started_at,1,10)=?",
-                     (_today(),)).fetchone()
+    """Dépensé aujourd'hui. Un passage sans coût relevé (tué, sans résultat, en cours) compte le plafond
+    du passage : on ne sait pas ce qu'il a coûté, il a pu atteindre le plafond."""
+    cap = float(get(conn, "claude_run_cap_usd"))
+    r = conn.execute("SELECT COALESCE(SUM(COALESCE(cost_usd, ?)),0) FROM agent_runs WHERE substr(started_at,1,10)=?",
+                     (cap, _today())).fetchone()
     return float(r[0] or 0)
+
+
+def approved_not_launched(conn: sqlite3.Connection, exclude_id: int | None = None) -> float:
+    """Montant des demandes accordées mais pas encore lancées (estimation, sinon plafond du passage)."""
+    cap = float(get(conn, "claude_run_cap_usd"))
+    r = conn.execute("SELECT COALESCE(SUM(COALESCE(est_usd, ?)),0) FROM agent_queue WHERE status='approved' AND id!=?",
+                     (cap, exclude_id or 0)).fetchone()
+    return float(r[0] or 0)
+
+
+def committed_today(conn: sqlite3.Connection, exclude_id: int | None = None) -> float:
+    """Dépensé + en cours + accordé non lancé : ce que le plafond du jour doit compter."""
+    return spent_today(conn) + approved_not_launched(conn, exclude_id)
 
 
 def command_kind(command: str) -> str:
@@ -123,6 +143,8 @@ def _worth_asking(conn: sqlite3.Connection, key: str, fingerprint: str, retry: b
         return True
     if last[0]["ended_at"] is None or not retry:
         return False
+    if parse_result(last[0]["log_path"]).get("subtype") == "error_max_budget_usd":
+        return False   # arrêté au plafond du passage : relancer la même situation repayerait le même plafond
     if len(last) > s.agent_max_retries and all(r["fingerprint"] == fingerprint for r in last):
         return False
     return db.age_seconds(last[0]["ended_at"]) > s.agent_backoff_s
@@ -142,7 +164,7 @@ def request(conn: sqlite3.Connection, key: str, command: str, reasons: list[str]
         return None
     est = estimate(conn, command)
     cfg = config(conn)
-    auto = cfg["mode"] == "auto" and spent_today(conn) + (est or cfg["run_cap_usd"]) <= cfg["day_cap_usd"]
+    auto = cfg["mode"] == "auto" and committed_today(conn) + (est or cfg["run_cap_usd"]) <= cfg["day_cap_usd"]
     cur = conn.execute(
         "INSERT INTO agent_queue (key, command, reasons, fingerprint, est_usd, status, decided_by, created_at, updated_at) "
         "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -187,6 +209,11 @@ def _agent_env() -> dict[str, str]:
     return env
 
 
+DEFAULT_MODEL = "claude-sonnet-5-5"   # orchestrateur /prod : Sonnet par défaut, RIOT_CLAUDE_MODEL surcharge.
+# Les sous-agents (.claude/agents/*.md) gardent leur propre modèle. Agent et Task restent permis :
+# le skill /prod délègue au script-doctor, au décorateur, etc. par l'outil Agent.
+
+
 def build_cmd(command: str, run_cap: float) -> list[str]:
     s = get_settings()
     cmd = [s.claude_bin, "-p", command,
@@ -197,8 +224,7 @@ def build_cmd(command: str, run_cap: float) -> list[str]:
     perms = s.repo_root / "config" / "agents-permissions.json"
     if perms.is_file():
         cmd += ["--settings", str(perms)]
-    if s.claude_model:
-        cmd += ["--model", s.claude_model]
+    cmd += ["--model", s.claude_model or DEFAULT_MODEL]
     return cmd
 
 
@@ -210,6 +236,8 @@ def launch_approved(conn: sqlite3.Connection) -> list[str]:
     for r in db.rows(conn.execute("SELECT * FROM agent_queue WHERE status='approved' ORDER BY id").fetchall()):
         if running_for(conn, r["key"]):
             continue
+        if not _within_day_cap(conn, r):
+            continue
         run_id = _launch(conn, r)
         if run_id is None:
             if _claude_missing:
@@ -219,6 +247,27 @@ def launch_approved(conn: sqlite3.Connection) -> list[str]:
                      (run_id, db.now(), r["id"]))
         launched.append(r["key"])
     return launched
+
+
+CAP_REASON = "Plafond du jour : "
+
+
+def _within_day_cap(conn: sqlite3.Connection, r: dict) -> bool:
+    """Revérifie le plafond du jour au lancement, même après l'accord de Michael. Au-delà, la demande
+    repasse en attente avec la raison écrite ; elle repartira quand le plafond le permettra."""
+    cfg = config(conn)
+    charge = r.get("est_usd") or cfg["run_cap_usd"]
+    engaged = committed_today(conn, exclude_id=r["id"])
+    if engaged + charge <= cfg["day_cap_usd"] + 1e-9:
+        return True
+    reasons = [x for x in json.loads(r["reasons"] or "[]") if not x.startswith(CAP_REASON)]
+    line = (f"{CAP_REASON}{_usd(engaged)} déjà engagés sur {_usd(cfg['day_cap_usd'])}, "
+            f"ce passage coûterait jusqu'à {_usd(charge)}. Monte le plafond dans la page Consommation pour le lancer.")
+    conn.execute("UPDATE agent_queue SET status='pending', reasons=?, updated_at=? WHERE id=?",
+                 (json.dumps(reasons + [line], ensure_ascii=False), db.now(), r["id"]))
+    notify.send_once(conn, f"agent-daycap:{r['id']}:{_today()}",
+                     f"✋ Un agent attend ({r['command']}) : {line} " + notify.regie_link("#/conso"))
+    return False
 
 
 def _launch(conn: sqlite3.Connection, req: dict) -> int | None:
@@ -251,6 +300,8 @@ def _launch(conn: sqlite3.Connection, req: dict) -> int | None:
 
 def parse_result(log_path: str | Path) -> dict:
     """Relève coût, tours et jetons dans la sortie JSON de `claude -p`."""
+    if not log_path:
+        return {}
     try:
         text = Path(log_path).read_text(encoding="utf-8", errors="replace")
     except OSError:

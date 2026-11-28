@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from . import catalogue as cat
 from . import db, notify, production, providers, routing, tournage
 from .settings import load_models
 
+RUNNING_MAX_S = 1800      # une prise « running » sans réponse après 30 min passe « check »
 MAX_FREE_RETRIES = 2      # relances automatiques d'un refus non facturé (PRODUCTION-PLANS-v3 §10)
 
 
@@ -135,9 +137,17 @@ def _aspect(conn: sqlite3.Connection, slug: str) -> str:
     return r["aspect_ratio"] if r else "16:9"
 
 
+# Motifs précis d'un refus de modération (Vertex : Responsible AI, codes de support, filtre de sécurité).
+# Mots entiers seulement : « constraint » ou « train » ne sont pas des refus.
+_REFUSAL_RE = re.compile(
+    r"modération|usage guidelines|\bfiltered\b|\bsupport codes?\b|\b(?:15236754|58061214|17301594|29310472|42876398|"
+    r"64151117|89371032|49114662|72817394|90789179|35561574|35561575|63429089|43188360|78610348|"
+    r"61493863|56562880|32635315)\b|responsible\s+ai|\brai\b|\bsafety\b",
+    re.IGNORECASE)
+
+
 def _is_refusal(msg: str) -> bool:
-    m = msg.lower()
-    return any(k in m for k in ("modération", "usage guidelines", "filtered", "15236754", "responsible ai", "rai"))
+    return bool(_REFUSAL_RE.search(msg or ""))
 
 
 def _refused_or_failed(conn: sqlite3.Connection, t: dict, msg: str, at_input: bool = False) -> None:
@@ -177,6 +187,12 @@ def poll_running(conn: sqlite3.Connection) -> int:
     """Suit les prises chez le fournisseur. Sans prise en cours, aucune requête sortante (R-T2)."""
     done = 0
     for t in db.rows(conn.execute("SELECT * FROM takes WHERE status='running' ORDER BY id").fetchall()):
+        if db.age_seconds(t["updated_at"]) > RUNNING_MAX_S:
+            msg = (f"Pas de réponse du fournisseur depuis {RUNNING_MAX_S // 60} minutes. La prise est peut-être partie "
+                   "et facturée : l'état est vérifié gratuitement avant tout nouvel envoi.")
+            conn.execute("UPDATE takes SET status='check', error=?, updated_at=? WHERE id=?", (msg, db.now(), t["id"]))
+            _notify(conn, {**t, "status": "check"}, "sans réponse du fournisseur depuis 30 minutes : à vérifier")
+            continue
         job = {"provider": t["provider"], "request_id": t["request_id"], "status_url": t["status_url"],
                "response_url": t["response_url"]}
         try:
@@ -197,7 +213,8 @@ def poll_running(conn: sqlite3.Connection) -> int:
             _after_done(conn, t)
             done += 1
         except Exception as exc:   # réseau : on réessaie au tour suivant
-            conn.execute("UPDATE takes SET error=?, updated_at=? WHERE id=?", (f"suivi : {exc}"[:500], db.now(), t["id"]))
+            # updated_at reste celui du départ : il mesure le délai sans réponse
+            conn.execute("UPDATE takes SET error=? WHERE id=?", (f"suivi : {exc}"[:500], t["id"]))
     return done
 
 
@@ -221,13 +238,39 @@ def mark_interrupted(conn: sqlite3.Connection) -> None:
                  ("Envoi interrompu (redémarrage) : la prise est peut-être partie. Vérifie avant de relancer.", db.now()))
 
 
-def relaunch(conn: sqlite3.Connection, take_id: int) -> dict:
-    """Michael relance une prise bloquée ou à vérifier, au même prix déjà accordé (même contenu)."""
+def _usd(x: float) -> str:
+    return f"{x:.2f}".replace(".", ",") + " $"
+
+
+def relaunch(conn: sqlite3.Connection, take_id: int, accepted_usd: float | None = None) -> dict:
+    """Michael relance une prise bloquée, à vérifier ou en échec.
+
+    - « blocked » : refus non facturé, la relance ne coûte rien.
+    - « check » : d'abord une vérification gratuite de l'état chez le fournisseur ; si la prise existe là-bas,
+      son suivi reprend sans nouvel envoi. Sinon c'est un nouvel envoi qui peut coûter.
+    - « failed », ou « check » sans trace chez le fournisseur : exige accepted_usd >= coût estimé
+      (même contrat que shoot), sinon ShootError avec le montant à accorder.
+    """
     t = db.row(conn.execute("SELECT * FROM takes WHERE id=?", (take_id,)).fetchone())
     if not t or t["status"] not in ("blocked", "check", "failed"):
         raise ShootError("Cette prise n'est pas à relancer.")
+    if t["status"] == "check" and (t.get("request_id") or t.get("status_url")):
+        job = {"provider": t["provider"], "request_id": t["request_id"], "status_url": t["status_url"],
+               "response_url": t["response_url"]}
+        try:
+            providers.status(job)
+        except Exception:
+            pass   # état inconnu : nouvel envoi, avec accord
+        else:
+            conn.execute("UPDATE takes SET status='running', error=NULL, updated_at=? WHERE id=?", (db.now(), take_id))
+            return {"ok": True, "verified": True, "resumed": True,
+                    "message": "La prise existe chez le fournisseur : son suivi reprend, rien n'est renvoyé."}
+    if t["status"] in ("check", "failed"):
+        est = round(float(t["est_usd"] or 0), 2)
+        if accepted_usd is None or est > float(accepted_usd) + 0.005:
+            raise ShootError(f"Cette relance peut être facturée : accorde {_usd(est)} pour la lancer (prise {take_id}).")
     conn.execute("UPDATE takes SET status='queued', retries=0, error=NULL, updated_at=? WHERE id=?", (db.now(), take_id))
-    return {"ok": True}
+    return {"ok": True, "verified": False, "resumed": False, "est_usd": float(t["est_usd"] or 0)}
 
 
 def tick(conn: sqlite3.Connection) -> dict:

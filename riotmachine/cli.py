@@ -710,8 +710,8 @@ def actor_for(args: Any) -> str:
     """Qui écrit (R-A4) : RIOT_ACTOR si posé, sinon l'agent que la commande suppose."""
     import os
     forced = os.environ.get("RIOT_ACTOR")
-    if forced:
-        return forced
+    if forced and forced.strip().lower() != "michael":
+        return forced   # jamais « michael » depuis la CLI : seule la régie signe pour lui
     cmd, action = args.cmd, getattr(args, "action", None)
     if cmd == "shots" and action == "import":
         return "agent:script-doctor"
@@ -730,7 +730,7 @@ def actor_for(args: Any) -> str:
     if cmd == "character":
         return "agent:directeur-casting"
     if cmd == "decide":
-        return "michael"
+        return "cli:decide"   # la CLI ne signe jamais « michael »
     if cmd in ("worker", "regie"):
         return "worker" if cmd == "worker" else "michael"
     return "agent:orchestrateur"

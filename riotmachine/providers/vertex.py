@@ -60,7 +60,8 @@ def _model_url(model_id: str, verb: str) -> str:
 
 def submit(model_cfg: dict, payload: dict) -> dict:
     if model_cfg.get("kind") == "image":
-        return _submit_image(model_cfg, payload)
+        # règle de Michael : crédits Google Cloud réservés à la vidéo, même avec une clé valide
+        raise _http.ProviderError("Les crédits Google Cloud sont réservés à la vidéo : aucune image ne part chez Google.")
     mime, b64 = _http.image_parts(payload["image"]) if payload.get("image") else (None, None)
     params = {"aspectRatio": payload.get("aspect_ratio") or "16:9", "durationSeconds": int(payload.get("duration") or 8),
               "resolution": payload.get("resolution") or "720p", "generateAudio": False, "sampleCount": 1,
