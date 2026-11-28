@@ -65,6 +65,53 @@ def needs_take(conn: sqlite3.Connection, shot: dict) -> bool:
     return shot_state(conn, shot) in ("pret", "a_refaire", "bloque")
 
 
+def _usd(x: float) -> str:
+    return f"{x:.2f}".replace(".", ",") + " $"
+
+
+def redo_suggestions(conn: sqlite3.Connection, shot_id: int, offer_key: str | None = None,
+                     motive: str | None = None) -> list[dict]:
+    """Suites concrètes de « Refaire », chiffrées : ce que coûterait de retourner ce plan seul.
+
+    Chaque suite : {key, label, usd, offer, kind}. `kind` : same_offer | other_offer | window. Rien n'est lancé :
+    Michael accorde le montant dans le plan de tournage. Aucune consigne adressée à Michael.
+    """
+    from . import catalogue as cat
+    from . import planner
+    shot = db.get_shot(conn, shot_id)
+    slug = shot["clip_slug"]
+    quality = tournage._quality(conn, slug)
+    seq = tournage.seq_row(conn, shot["sequence_id"]) if shot.get("sequence_id") else {"options": {}, "profile": None}
+    opts = {k: v for k, v in (seq.get("options") or {}).items() if k in ("mode", "start_image")}
+    offers = cat.offers()
+    reserves = cat.reserves(conn)
+    by = {o["key"]: o for o in offers}
+    out: list[dict] = []
+    plans = {o["key"]: planner.plan_sequence([shot], o, quality=quality, options=opts, reserves=reserves)
+             for o in offers}
+    if offer_key in plans and plans[offer_key].get("usable") and not plans[offer_key]["blocking"]:
+        p = plans[offer_key]
+        out.append({"key": "same_offer", "kind": "same_offer", "offer": offer_key, "usd": p["total_usd"],
+                    "label": f"Retourner ce plan avec la même offre : {_usd(p['total_usd'])}",
+                    "funding_label": p.get("funding_label")})
+    cur_note = cat.profile_note(by[offer_key], plans[offer_key]["profile"]) if offer_key in by else "unknown"
+    rank_note = {"ok": 0, "weak": 1, "unknown": 2, "no": 3}
+    pool = [p for k, p in plans.items() if k != offer_key and p.get("usable") and not p["blocking"]
+            and rank_note.get(cat.profile_note(by[k], p["profile"]), 2) <= min(rank_note.get(cur_note, 2), 1)]
+    if pool:
+        best = min(pool, key=lambda p: (rank_note.get(cat.profile_note(by[p["offer"]], p["profile"]), 2),
+                                        planner.cash_usd(p), p["total_usd"], p["offer"]))
+        better = rank_note.get(cat.profile_note(by[best["offer"]], best["profile"]), 2) < rank_note.get(cur_note, 2)
+        out.append({"key": "other_offer", "kind": "other_offer", "offer": best["offer"], "usd": best["total_usd"],
+                    "label": (f"Retourner ce plan avec {best['offer_label']}"
+                              f"{', mieux notée pour ce plan' if better else ''} : {_usd(best['total_usd'])}"),
+                    "funding_label": best.get("funding_label")})
+    if motive in ("rythme", "debut_fin"):
+        out.append({"key": "window", "kind": "window", "offer": None, "usd": 0.0,
+                    "label": "Régler le début et la vitesse dans la prise : gratuit"})
+    return out
+
+
 def view(conn: sqlite3.Connection, seq_id: int) -> dict[str, Any]:
     seq = tournage.seq_row(conn, seq_id)
     shots = [s for s in tournage.seq_shots(conn, seq_id) if s["shootable"]]
@@ -74,7 +121,13 @@ def view(conn: sqlite3.Connection, seq_id: int) -> dict[str, Any]:
         pairs = _pairs(conn, s["id"])
         st = shot_state(conn, s, pairs)
         d = round(float(s["t_end"]) - float(s["t_start"]), 3)
+        again = []
+        if st == "a_refaire":
+            last = next((p for p in pairs if p["verdict"] == "redo"), pairs[0] if pairs else None)
+            again = redo_suggestions(conn, s["id"], last["offer_key"] if last else None,
+                                     last["motive"] if last else None)
         out.append({"id": s["id"], "num": s["num"], "t_start": s["t_start"], "t_end": s["t_end"], "duration": d,
+                    "redo_options": again,
                     "words": s.get("script") or s["description"], "state": st, "state_label": STATE_LABEL[st],
                     "takes": [{"take_id": p["take_id"], "status": p["take_status"], "path": p["path"],
                                "t_in": p["t_in"], "t_out": p["t_out"], "speed": p["speed"], "kept": bool(p["kept"]),
@@ -83,7 +136,8 @@ def view(conn: sqlite3.Connection, seq_id: int) -> dict[str, Any]:
                                "cost_usd": p["cost_usd"] if p["cost_usd"] is not None else p["est_usd"],
                                "error": p["error"]} for p in pairs]})
     return {"sequence": seq, "shots": out, "song_path": clip.get("song_path"),
-            "motives": [{"key": k, **v} for k, v in MOTIVES.items()]}
+            "motives": [{"key": k, **v} for k, v in MOTIVES.items()], "motive_optional": True,
+            "motive_default": "autre"}
 
 
 def _pair(conn: sqlite3.Connection, take_id: int, shot_id: int) -> dict:
@@ -132,17 +186,23 @@ def keep(conn: sqlite3.Connection, take_id: int, shot_id: int) -> dict:
     return {"ok": True}
 
 
-def redo(conn: sqlite3.Connection, take_id: int, shot_id: int, motive: str, note: str = "") -> dict:
-    if motive not in MOTIVES:
-        raise tournage.TournageError("Motif inconnu")
-    _pair(conn, take_id, shot_id)
+def redo(conn: sqlite3.Connection, take_id: int, shot_id: int, motive: str | None = None, note: str = "") -> dict:
+    """Marque le plan à refaire. Le motif est facultatif (« autre » par défaut) : une note libre suffit.
+    Renvoie des suites chiffrées (`suggestions`) ; `next` garde le texte du motif pour l'ancien écran."""
+    if not motive or motive not in MOTIVES:
+        motive = "autre"
+    p = _pair(conn, take_id, shot_id)
+    offer = conn.execute("SELECT offer_key FROM takes WHERE id=?", (take_id,)).fetchone()
     with db.tx(conn):
         conn.execute("UPDATE take_shots SET kept=0, verdict='redo', motive=?, note=?, decided_at=? "
                      "WHERE take_id=? AND shot_id=?", (motive, (note or "").strip() or None, db.now(), take_id, shot_id))
         _log(conn, shot_id, "refaire", None, f"{motive}: {note}", "plan à refaire")
         if (note or "").strip():
             db.add_note(conn, shot_id, "michael", f"Dérushage, {MOTIVES[motive]['label']} : {note.strip()}")
-    return {"ok": True, "next": MOTIVES[motive]["next"]}
+    sugg = redo_suggestions(conn, shot_id, offer["offer_key"] if offer else None, motive)
+    return {"ok": True, "next": sugg[0]["label"] if sugg else MOTIVES[motive]["next"], "suggestions": sugg,
+            "hint": MOTIVES[motive]["next"],
+            "next_label": sugg[0]["label"] if sugg else MOTIVES[motive]["next"]}
 
 
 def kept_segments(conn: sqlite3.Connection, slug: str, block_nums: list[int] | None = None) -> list[dict]:

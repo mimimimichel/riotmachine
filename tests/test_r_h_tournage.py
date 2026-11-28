@@ -175,7 +175,7 @@ def test_r_h13_derush_keep_redo_window(clip):
     db.set_actor("michael")
     derush.keep(clip, t1, s1["id"])
     r = derush.redo(clip, s2["takes"][0]["take_id"], s2["id"], "parasite", "un cadenas apparaît")
-    assert "mots pièges" in r["next"]
+    assert r["suggestions"] and "$" in r["next"]      # suite chiffrée, plus une consigne
     with pytest.raises(tournage.TournageError, match="0,9 et 1,1"):
         derush.set_window(clip, t1, s1["id"], 0.2, 1.3)
     w = derush.set_window(clip, t1, s1["id"], 0.5, 1.1)

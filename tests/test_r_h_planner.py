@@ -91,7 +91,7 @@ def test_r_h5_payment_order_reserve_first():
     shots = [shot(1, 0, 3)]
     reserve = {"vertex": {"remaining": 100, "label": "crédits Google"}}
     cheap_cash = offer("cash", provider="fal", price=0.05)
-    pricey_reserve = offer("res", provider="vertex", price=0.2)
+    pricey_reserve = offer("res", provider="vertex", price=0.07)
     ranked = planner.candidates(shots, [cheap_cash, pricey_reserve], reserves=reserve)
     assert ranked[0]["offer"] == "res" and ranked[0]["funding"] == "reserve:vertex"
     # sans réserve : le moins cher
