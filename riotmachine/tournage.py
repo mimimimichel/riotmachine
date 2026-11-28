@@ -295,7 +295,7 @@ def element_gaps(conn: sqlite3.Connection, shots: list[dict]) -> list[str]:
                           (e["id"],)).fetchone()
         if not ok:
             out.append(f"{e['name']} n'a pas d'image de référence (seulement de l'inspiration, ou rien) : "
-                       "dans Références, choisis « Utiliser telle quelle » pour l'envoyer.")
+                       "dans Références, choisis « Utiliser cette image telle quelle » pour l'envoyer.")
     return out
 
 
