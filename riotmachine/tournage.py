@@ -582,7 +582,7 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True, *,
         t["already"] = [w["num"] for w in t["shots"] if w["shot_id"] in taken]
     out["plan"] = plan
     out["badge"] = (f"{cat.PROFILE_LABEL[plan['profile']]} · {plan['offer_label']} · {len(plan['takes'])} prise"
-                    f"{'s' if len(plan['takes']) > 1 else ''} · {plan['total_usd']:.2f} $ · {plan['funding_label']}".replace(".", ",")
+                    f"{'s' if len(plan['takes']) > 1 else ''} · {plan['total_usd']:.2f} $".replace(".", ",") + f" · {plan['funding_label']}"
                     if shootable else ("tous les plans validés sont tournés" if any(x["shootable"] for x in shots)
                                        else "aucun plan d'un bloc validé"))
     if detail:
