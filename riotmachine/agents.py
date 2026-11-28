@@ -27,7 +27,7 @@ from .settings import get_settings
 
 # Réglages modifiables depuis la régie, rangés dans settings_kv
 DEFAULTS: dict[str, str] = {
-    "agent_mode": "accord",          # accord | auto
+    "agent_mode": "auto",            # auto (défaut, décision de Michael du 28/11) | accord
     "claude_day_cap_usd": "3.0",     # plafond du jour, tous agents confondus
     "claude_run_cap_usd": "1.0",     # plafond d'un passage (--max-budget-usd)
 }
@@ -164,7 +164,8 @@ def request(conn: sqlite3.Connection, key: str, command: str, reasons: list[str]
         return None
     est = estimate(conn, command)
     cfg = config(conn)
-    auto = cfg["mode"] == "auto" and committed_today(conn) + (est or cfg["run_cap_usd"]) <= cfg["day_cap_usd"]
+    # Claude tourne dans l'abonnement Max : aucun plafond en dollars (Michael, 28/11/2026)
+    auto = cfg["mode"] == "auto"
     cur = conn.execute(
         "INSERT INTO agent_queue (key, command, reasons, fingerprint, est_usd, status, decided_by, created_at, updated_at) "
         "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -220,7 +221,7 @@ def build_cmd(command: str, run_cap: float) -> list[str]:
            "--permission-mode", "acceptEdits",
            "--allowedTools", "Bash(riot *),Bash(ffmpeg *),Bash(ffprobe *),Read,Write,Edit,Glob,Grep,Agent,Task",
            "--output-format", "json",
-           "--max-budget-usd", f"{run_cap:.2f}"]
+           ]
     perms = s.repo_root / "config" / "agents-permissions.json"
     if perms.is_file():
         cmd += ["--settings", str(perms)]
@@ -233,6 +234,9 @@ def launch_approved(conn: sqlite3.Connection) -> list[str]:
     if not get_settings().agents_enabled:
         return []
     launched = []
+    if get(conn, "agent_mode") == "auto":
+        # les demandes restées en attente sous l'ancien régime partent aussi
+        conn.execute("UPDATE agent_queue SET status='approved', decided_by='code:auto', updated_at=? WHERE status='pending'", (db.now(),))
     for r in db.rows(conn.execute("SELECT * FROM agent_queue WHERE status='approved' ORDER BY id").fetchall()):
         if running_for(conn, r["key"]):
             continue
@@ -253,6 +257,7 @@ CAP_REASON = "Plafond du jour : "
 
 
 def _within_day_cap(conn: sqlite3.Connection, r: dict) -> bool:
+    return True   # plus de plafond du jour : Claude reste dans l'abonnement Max (Michael, 28/11/2026)
     """Revérifie le plafond du jour au lancement, même après l'accord de Michael. Au-delà, la demande
     repasse en attente avec la raison écrite ; elle repartira quand le plafond le permettra."""
     cfg = config(conn)
