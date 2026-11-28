@@ -136,10 +136,19 @@ def shoot(seq_id: int, body: Shoot) -> dict[str, Any]:
         raise _err(exc)
 
 
+class Relaunch(BaseModel):
+    accepted_usd: float | None = None
+
+
 @router.post("/api/takes/{take_id}/relaunch")
-def relaunch(take_id: int) -> dict[str, Any]:
+def relaunch(take_id: int, body: Relaunch | None = None) -> dict[str, Any]:
+    """Relance une prise. Le montant accordé est transmis à prises.relaunch s'il sait le recevoir."""
+    import inspect
+    kwargs: dict[str, Any] = {}
+    if "accepted_usd" in inspect.signature(prises.relaunch).parameters:
+        kwargs["accepted_usd"] = body.accepted_usd if body else None
     try:
-        return prises.relaunch(_conn(), take_id)
+        return prises.relaunch(_conn(), take_id, **kwargs)
     except ERRORS as exc:
         raise _err(exc)
 
@@ -189,10 +198,41 @@ def take_shot(take_id: int, shot_id: int, body: Verdict) -> dict[str, Any]:
 @router.post("/api/clips/{slug}/montage")
 def montage_start(slug: str) -> dict[str, Any]:
     from .. import montage
-    return montage.start(slug)
+    try:
+        return montage.start(slug)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Le montage ne peut pas démarrer : {exc}")
 
 
 @router.get("/api/clips/{slug}/montage")
 def montage_status(slug: str) -> dict[str, Any]:
     from .. import montage
     return montage.status(slug)
+
+
+# --- découpage en séquences par lieu (déterministe, aucune dépense) -------------------------
+
+def _need(name: str):
+    fn = getattr(tournage, name, None)
+    if fn is None:
+        raise HTTPException(status_code=501, detail="Le découpage en séquences par lieu n'est pas encore disponible.")
+    return fn
+
+
+@router.post("/api/clips/{slug}/sequences/propose")
+@router.get("/api/clips/{slug}/sequences/propose")
+def propose_sequences(slug: str) -> Any:
+    fn = _need("propose_sequences")
+    try:
+        return fn(_conn(), slug)
+    except ERRORS as exc:
+        raise _err(exc)
+
+
+@router.post("/api/clips/{slug}/sequences/apply-proposal")
+def apply_proposal(slug: str, body: dict[str, Any] | None = None) -> Any:
+    fn = _need("apply_sequence_proposal")
+    try:
+        return fn(_conn(), slug, body or {})
+    except ERRORS as exc:
+        raise _err(exc)

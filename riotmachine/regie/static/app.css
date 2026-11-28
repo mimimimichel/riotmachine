@@ -971,3 +971,20 @@ pre.prompt { white-space: pre-wrap; font-size: 12px; max-height: 260px; overflow
 .derushplayer video { width: 100%; max-height: 52vh; background: #000; border-radius: 8px; }
 .derushplayer input[type=range] { width: 100%; }
 
+
+/* --- v3 tournage (agent D) --- */
+.v3 .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.v3 .choice { border: 1px solid #ffffff1a; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.v3 .choice.on { border-color: var(--violet); }
+.v3 .choice .btn { margin-top: auto; align-self: flex-start; min-height: 44px; }
+.v3 details.tech { border-top: 1px dashed #ffffff1f; margin-top: 6px; padding-top: 6px; }
+.v3 details.tech > summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.v3 .check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.v3 .check input { width: 22px; height: 22px; flex: none; }
+.v3 .alertact { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.v3 .alertact span { flex: 1; min-width: 14em; }
+.v3 .pickbar { position: fixed; left: 8px; right: 8px; bottom: env(safe-area-inset-bottom, 0px); max-width: 760px; margin: 0 auto; z-index: 30; background: var(--panel, #15131f); box-shadow: 0 -6px 18px #000c; max-height: 60vh; overflow: auto; }
+.v3 .pickbar[hidden] { display: none; }
+.v3 .seqshots input[type=checkbox] { width: 20px; height: 20px; vertical-align: middle; }
+.v3 .btn { min-height: 40px; }
+@media (max-width: 480px) { .v3 .row { flex-wrap: wrap; } .v3 .shootbar .btn { width: 100%; } }
