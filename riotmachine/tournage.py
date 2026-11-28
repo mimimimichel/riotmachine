@@ -58,6 +58,93 @@ def seq_shots(conn: sqlite3.Connection, seq_id: int) -> list[dict]:
     return shots
 
 
+# --- zones à résoudre et abandon d'un plan (R-H25, §14.1) ---------------------------------
+
+ZONE_EPS = 0.05
+
+
+def _sec(x: float) -> str:
+    return f"{x:.1f}".replace(".", ",")
+
+
+def abandon_shot(conn: sqlite3.Connection, shot_id: int, reason: str = "") -> dict:
+    """Michael abandonne un plan (« Impossible à tourner »). Le plan sort du découpage, restaurable ; aucun
+    voisin ne bouge. Le trou laissé devient une zone « à résoudre » qui bloque le tournage de ses plans voisins."""
+    s = db.get_shot(conn, shot_id)
+    if not s or s.get("deleted_at"):
+        raise TournageError("Ce plan n'est plus dans le découpage.")
+    with db.tx(conn):
+        db.update(conn, "shots", shot_id, {"deleted_at": db.now()}, reason="plan abandonné")
+        conn.execute("INSERT INTO changes (table_name, row_id, field, old, new, author, reason, created_at) "
+                     "VALUES ('shots', ?, 'abandon', NULL, ?, ?, 'plan abandonné', ?)",
+                     (str(shot_id), (reason or "").strip() or "abandonné", db.actor(), db.now()))
+        db.add_note(conn, shot_id, "michael", f"Plan abandonné : {(reason or '').strip() or 'impossible à tourner'}")
+    zs = [z for z in zones(conn, s["clip_slug"]) if shot_id in z["abandoned"]]
+    return {"ok": True, "zones": zs}
+
+
+def zones(conn: sqlite3.Connection, slug: str) -> list[dict]:
+    """Zones à résoudre du clip : trou ou chevauchement entre plans d'un même bloc, ou plan abandonné non remplacé.
+    Jamais corrigées d'office (§14.1). Les plans qui bordent la zone ne se tournent pas tant qu'elle reste ouverte."""
+    live = db.rows(conn.execute(
+        "SELECT s.id, s.num, s.t_start, s.t_end, s.block_id, s.sequence_id, COALESCE(b.num, 0) AS bnum FROM shots s "
+        "LEFT JOIN blocks b ON b.id=s.block_id WHERE s.clip_slug=? AND s.deleted_at IS NULL "
+        "ORDER BY COALESCE(b.num, 0), s.t_start, s.id", (slug,)).fetchall())
+    gone = db.rows(conn.execute(
+        "SELECT s.id, s.num, s.t_start, s.t_end, s.block_id, s.sequence_id, COALESCE(b.num, 0) AS bnum, "
+        "(SELECT new FROM changes c WHERE c.table_name='shots' AND c.row_id=CAST(s.id AS TEXT) AND c.field='abandon' "
+        "ORDER BY c.id DESC LIMIT 1) AS why FROM shots s LEFT JOIN blocks b ON b.id=s.block_id "
+        "WHERE s.clip_slug=? AND s.deleted_at IS NOT NULL", (slug,)).fetchall())
+    gone = [g for g in gone if g["why"] is not None]
+    out: list[dict] = []
+    by_block: dict[Any, list[dict]] = {}
+    for s in live:
+        by_block.setdefault(s["block_id"], []).append(s)
+    for bid, lst in by_block.items():
+        for a, b in zip(lst, lst[1:]):
+            d = float(b["t_start"]) - float(a["t_end"])
+            if abs(d) > ZONE_EPS:
+                out.append({"kind": "trou" if d > 0 else "chevauchement",
+                            "t_start": float(a["t_end"]) if d > 0 else float(b["t_start"]),
+                            "t_end": float(b["t_start"]) if d > 0 else min(float(a["t_end"]), float(b["t_end"])),
+                            "block_id": bid, "shots": [a["id"], b["id"]], "nums": [a["num"], b["num"]],
+                            "sequence_ids": {a["sequence_id"], b["sequence_id"]}, "abandoned": [], "reasons": []})
+    for g in gone:
+        lo, hi = float(g["t_start"]), float(g["t_end"])
+        cover = sorted((max(lo, float(s["t_start"])), min(hi, float(s["t_end"]))) for s in by_block.get(g["block_id"], [])
+                       if float(s["t_start"]) < hi and float(s["t_end"]) > lo)
+        free, cur = [], lo
+        for a, b in cover:
+            if a - cur > ZONE_EPS:
+                free.append((cur, a))
+            cur = max(cur, b)
+        if hi - cur > ZONE_EPS:
+            free.append((cur, hi))
+        for a, b in free:
+            z = next((z for z in out if z["kind"] == "trou" and z["block_id"] == g["block_id"]
+                      and z["t_start"] < b and z["t_end"] > a), None)
+            if z is None:
+                nb = [s for s in by_block.get(g["block_id"], []) if abs(float(s["t_end"]) - a) < ZONE_EPS
+                      or abs(float(s["t_start"]) - b) < ZONE_EPS]
+                z = {"kind": "trou", "t_start": a, "t_end": b, "block_id": g["block_id"], "shots": [s["id"] for s in nb],
+                     "nums": [s["num"] for s in nb], "sequence_ids": {s["sequence_id"] for s in nb}, "abandoned": [],
+                     "reasons": []}
+                out.append(z)
+            z["abandoned"].append(g["id"])
+            z["sequence_ids"].add(g["sequence_id"])
+            z["reasons"].append(f"plan {g['num']} abandonné : {g['why']}")
+    for z in out:
+        z["sequence_ids"] = sorted(x for x in z["sequence_ids"] if x is not None)
+        z["duration"] = round(z["t_end"] - z["t_start"], 3)
+        who = " et ".join(f"le plan {n}" for n in z["nums"]) or "ce passage"
+        why = f" ({' ; '.join(z['reasons'])})" if z["reasons"] else ""
+        z["text"] = (f"Zone à résoudre de {_sec(z['t_start'])} s à {_sec(z['t_end'])} s, "
+                     f"{'trou' if z['kind'] == 'trou' else 'chevauchement'}{why}. "
+                     f"Le tournage de {who} attend ta décision : rallonge un voisin, ajoute un plan ou remets le plan abandonné.")
+    out.sort(key=lambda z: z["t_start"])
+    return out
+
+
 def char_name(conn: sqlite3.Connection, slug: str) -> str:
     r = conn.execute("SELECT name FROM characters WHERE slug=?", (slug,)).fetchone()
     return (r["name"] if r and r["name"] else slug)
@@ -280,6 +367,11 @@ def shot_action(conn: sqlite3.Connection, s: dict) -> str:
     return (s.get("action_en") or _mentions(conn, s["clip_slug"], s.get("detail") or s.get("description") or "")).strip()
 
 
+def _has_look_en(conn: sqlite3.Connection) -> bool:
+    """La table des tenues porte-t-elle un champ anglais `description_en` ? (pas encore au schéma)"""
+    return any(r[1] == "description_en" for r in conn.execute("PRAGMA table_info(looks)"))
+
+
 def _identity(conn: sqlite3.Connection, slug: str, shots: list[dict]) -> list[dict]:
     blocks = []
     chars = sorted({c for s in shots for c in (s.get("characters") or [])})
@@ -293,9 +385,15 @@ def _identity(conn: sqlite3.Connection, slug: str, shots: list[dict]) -> list[di
             blocks.append({"block": "Identité", "who": ch, "source": "référentiel", "text": txt.strip()})
         looks = {s.get("looks_eff", {}).get(ch) for s in shots}
         for lk in sorted(x for x in looks if x):
-            r = conn.execute("SELECT description FROM looks WHERE character_slug=? AND slug=?", (ch, lk)).fetchone()
-            if r and r["description"]:
-                blocks.append({"block": "Tenue", "who": ch, "source": "référentiel", "text": r["description"].strip()})
+            r = conn.execute(f"SELECT description{', description_en' if _has_look_en(conn) else ''} FROM looks "
+                             f"WHERE character_slug=? AND slug=?", (ch, lk)).fetchone()
+            if r:
+                en = (r["description_en"] if _has_look_en(conn) else "") or ""
+                if en.strip():
+                    blocks.append({"block": "Tenue", "who": ch, "source": "référentiel", "text": en.strip(),
+                                   "field": "description_en"})
+                elif r["description"]:
+                    blocks.append({"block": "Tenue", "who": ch, "source": "référentiel", "text": r["description"].strip()})
     return blocks
 
 
@@ -311,8 +409,8 @@ def _objects(conn: sqlite3.Connection, shots: list[dict]) -> list[dict]:
         return []
     marks = ",".join("?" * len(ids))
     out = []
-    for e in conn.execute(f"SELECT DISTINCT e.id, e.kind, e.name, COALESCE(NULLIF(e.prompt,''), e.description) AS d, "
-                          f"(COALESCE(e.prompt,'')!='') AS has_en "
+    for e in conn.execute(f"SELECT DISTINCT e.id, e.kind, e.name, COALESCE(NULLIF(e.prompt,''), NULLIF(e.prompt_agent,''), e.description) AS d, "
+                          f"(COALESCE(e.prompt,'')!='' OR COALESCE(e.prompt_agent,'')!='') AS has_en "
                           f"FROM shot_elements se JOIN elements e ON e.id=se.element_id WHERE se.shot_id IN ({marks}) "
                           f"AND e.kind IN ('objet','decor') ORDER BY e.kind DESC, e.name", ids):
         if e["d"]:
@@ -428,7 +526,12 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True, *,
         x["state"] = derush.shot_state(conn, x)
         x["state_label"] = derush.STATE_LABEL[x["state"]]
     # le plan de tournage ne porte que les plans qui ont besoin d'une prise (jamais tournés, à refaire, bloqués)
-    shootable = [s for s in shots if s["shootable"] and s["state"] in ("pret", "a_refaire", "bloque")]
+    zs = [z for z in zones(conn, seq["clip_slug"]) if seq_id in z["sequence_ids"]]
+    zone_shots = {i for z in zs for i in z["shots"]}
+    for x in shots:
+        x["blocked_zone"] = x["id"] in zone_shots
+    shootable = [s for s in shots if s["shootable"] and s["state"] in ("pret", "a_refaire", "bloque")
+                 and not s["blocked_zone"]]
     offers = offers if offers is not None else cat.offers()
     reserves = reserves if reserves is not None else cat.reserves(conn)
     quality = _quality(conn, seq["clip_slug"])
@@ -447,7 +550,8 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True, *,
     recommended = ranked[0] if ranked else None
     chosen_key = seq.get("offer_key") or (recommended["offer"] if recommended else None)
     o = next((x for x in offers if x["key"] == chosen_key), None)
-    out: dict[str, Any] = {"sequence": seq, "shots": shots, "quality": quality,
+    out: dict[str, Any] = {"sequence": seq, "shots": shots, "quality": quality, "zones": zs,
+                           "zones_blocked": [x["num"] for x in shots if x["blocked_zone"]],
                            "profile": planner.sequence_profile(shootable, seq.get("profile")),
                            "profile_label": cat.PROFILE_LABEL[planner.sequence_profile(shootable, seq.get("profile"))],
                            "recommended": recommended["offer"] if recommended else None,
