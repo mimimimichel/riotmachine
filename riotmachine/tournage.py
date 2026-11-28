@@ -132,15 +132,18 @@ def zones(conn: sqlite3.Connection, slug: str) -> list[dict]:
                 out.append(z)
             z["abandoned"].append(g["id"])
             z["sequence_ids"].add(g["sequence_id"])
-            z["reasons"].append(f"plan {g['num']} abandonné : {g['why']}")
+            why_g = (g["why"] or "").strip()
+            z["reasons"].append(f"plan {g['num']} abandonné" + (f" : {why_g}" if why_g and why_g.lower() not in ("abandonné", "impossible à tourner") else ""))
     for z in out:
         z["sequence_ids"] = sorted(x for x in z["sequence_ids"] if x is not None)
         z["duration"] = round(z["t_end"] - z["t_start"], 3)
-        who = " et ".join(f"le plan {n}" for n in z["nums"]) or "ce passage"
+        nums = [str(n) for n in z["nums"]]
+        who = (f"du plan {nums[0]}" if len(nums) == 1 else
+               f"des plans {', '.join(nums[:-1])} et {nums[-1]}" if nums else "de ce passage")
         why = f" ({' ; '.join(z['reasons'])})" if z["reasons"] else ""
         z["text"] = (f"Zone à résoudre de {_sec(z['t_start'])} s à {_sec(z['t_end'])} s, "
                      f"{'trou' if z['kind'] == 'trou' else 'chevauchement'}{why}. "
-                     f"Le tournage de {who} attend ta décision : rallonge un voisin, ajoute un plan ou remets le plan abandonné.")
+                     f"Le tournage {who} attend ta décision : rallonge un voisin, ajoute un plan ou remets le plan abandonné.")
     out.sort(key=lambda z: z["t_start"])
     return out
 
@@ -610,7 +613,9 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True, *,
         out["alternatives_all"] = [{"offer": p["offer"], "label": p["offer_label"], "provider": p.get("provider"),
                                     "total_usd": p["total_usd"], "usable": p.get("usable"),
                                     "funding_label": p.get("funding_label")} for p in ranked]
-        out["choices"] = (planner.choices(deduped, planner.dedupe_by_model(best_q, keep=o["key"]), offers, plan,
+        # les trois choix se calculent sur toutes les offres, jamais sur celle déjà choisie (sinon l'Économique
+        # disparaît dès que Michael prend un autre choix du même modèle)
+        out["choices"] = (planner.choices(planner.dedupe_by_model(ranked), planner.dedupe_by_model(best_q), offers, plan,
                                           shot_taken=taken) if shootable else [])
         for tip in planner.waste_tips(plan, ranked, offers):
             out.setdefault("tips", []).append(tip)

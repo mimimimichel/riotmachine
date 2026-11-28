@@ -379,8 +379,9 @@ def _px(res: str) -> int:
 
 def _same(a: dict, b: dict) -> bool:
     """Deux plans identiques pour Michael : même offre, ou même modèle au même prix, à la même résolution."""
-    if a.get("resolution") != b.get("resolution"):
-        return False
+    same_price = round(a["total_usd"], 2) == round(b["total_usd"], 2)
+    if a.get("resolution") != b.get("resolution") and not (a["offer"] == b["offer"] and same_price):
+        return False   # même offre au même prix : la résolution plus haute est offerte, un seul choix suffit
     return a["offer"] == b["offer"] or (a["offer_label"] == b["offer_label"]
                                         and round(a["total_usd"], 2) == round(b["total_usd"], 2))
 
@@ -426,7 +427,7 @@ def choices(ranked: list[dict], best_quality: list[dict], offers: list[dict], cu
             twin["label"] = _join_labels([CHOICE_LABELS[k] for k in twin["keys"]] + [CHOICE_LABELS[key]])
             twin["keys"].append(key)
             if key == "qualite":
-                twin["apply"]["resolution"] = p["resolution"]
+                twin["apply"]["resolution"] = twin["resolution"] = p["resolution"]
             continue
         out.append({"key": key, "keys": [key], "label": CHOICE_LABELS[key], "also_labels": [], "_plan": p,
                     "recommended": False, "offer": p["offer"],

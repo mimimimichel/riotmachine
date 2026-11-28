@@ -43,7 +43,24 @@ def test_failed_same_situation_waits_for_backoff(studio, monkeypatch, tmp_path):
     conn.execute("INSERT INTO agent_runs (clip_slug, reason, fingerprint, log_path, started_at, ended_at, exit_code) "
                  "VALUES ('c','r','fp',NULL,?,?,1)", (db.now(), db.now()))
     assert agents._worth_asking(conn, "c", "fp", True) is False      # échec tout frais : on attend le délai
-    assert agents._worth_asking(conn, "c", "autre", True) is True    # la situation a changé : nouvelle demande
+    # même si la situation change : un agent qui échoue ne repart pas toutes les 30 s (simulation du 28/11)
+    assert agents._worth_asking(conn, "c", "autre", True) is False
+    old = "2000-01-01T00:00:00Z"
+    conn.execute("UPDATE agent_runs SET started_at=?, ended_at=?", (old, old))
+    assert agents._worth_asking(conn, "c", "autre", True) is True    # délai passé : nouvel essai
+
+
+def test_failures_in_a_row_stop_until_michael_relaunches(studio, monkeypatch, tmp_path):
+    cli.main(["init"])
+    conn = db.connect()
+    old = "2000-01-01T00:00:00Z"
+    for fp in ("a", "b", "c"):   # agent_max_retries = 2 par défaut : trois échecs de suite
+        conn.execute("INSERT INTO agent_runs (clip_slug, reason, fingerprint, log_path, started_at, ended_at, exit_code) "
+                     "VALUES ('c','r',?,NULL,?,?,1)", (fp, old, old))
+    assert agents._worth_asking(conn, "c", "d", True) is False        # arrêt : seul « Relancer » repart
+    conn.execute("INSERT INTO agent_runs (clip_slug, reason, fingerprint, log_path, started_at, ended_at, exit_code) "
+                 "VALUES ('c','r','d',NULL,?,?,0)", (old, old))
+    assert agents._worth_asking(conn, "c", "e", True) is True         # un succès remet le compteur à zéro
 
 
 # 4 : modèle par défaut ------------------------------------------------------------------

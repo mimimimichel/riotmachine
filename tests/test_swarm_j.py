@@ -119,6 +119,27 @@ def test_g3_offres_identiques_fusionnees_en_un_libelle_honnete(stub):
     assert len(ch) == 1
 
 
+def test_g3_meme_offre_meme_prix_a_deux_resolutions_un_seul_choix(stub):
+    # simulation du 28/11 : Équilibré et Meilleure qualité identiques (même modèle, même prix), seule la résolution change
+    offers = [_offer("a", 0.05), _offer("b", 0.24)]
+    ranked = [_plan("b", "B", 2.4, "720p"), _plan("a", "A", 0.96, "720p")]
+    best = [_plan("b", "B", 2.4, "1080p"), _plan("a", "A", 0.96, "1080p")]
+    ch = planner.choices(ranked, best, offers, None)
+    labels = [c["label"] for c in ch]
+    assert "Économique" in labels[0] and len(ch) == 2
+    twin = next(c for c in ch if c["offer"] == "b")
+    assert twin["label"] == "Équilibré et Meilleure qualité" and twin["resolution"] == "1080p"
+    assert twin["apply"]["resolution"] == "1080p"
+
+
+def test_g3_choix_calcules_sur_toutes_les_offres_meme_apres_un_choix(stub):
+    # même modèle chez deux fournisseurs : le moins cher reste l'Économique même si Michael a choisi l'autre
+    plans = [_plan("cher", "Veo", 2.4, "720p"), _plan("pascher", "Veo", 0.96, "720p")]
+    ded = planner.dedupe_by_model(plans)
+    assert [p["offer"] for p in ded] == ["pascher"]
+    assert planner.dedupe_by_model(plans, keep="cher")[0]["offer"] == "cher"   # l'affichage du choix courant
+
+
 # --- S4 : repli de référence refusée ---------------------------------------------------------
 
 @pytest.fixture

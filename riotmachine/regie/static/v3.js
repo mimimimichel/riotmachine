@@ -637,7 +637,7 @@ const post = async (take, shot, json, msg) => {
     try {
       const r = await api(`/api/takes/${take}/shots/${shot}`, { json });
       derushNotice = "";
-      toast(r.next ? `${msg}. ${r.next}` : msg); song && song.pause(); await renderDerush(box, clip, id);
+      toast(msg); song && song.pause(); await renderDerush(box, clip, id);
       if (["keep", "redo"].includes(json.action)) {   // G4 : la carte prochaine étape et le montage suivent la décision
         if (r.next) document.querySelectorAll("[data-nextbox]").forEach((b) => setNextBox(b, clip.slug, r.next)); else refreshNextBox(clip.slug);
         const sec = document.getElementById("montagebox");

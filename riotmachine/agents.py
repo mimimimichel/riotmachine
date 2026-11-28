@@ -126,6 +126,17 @@ def _worth_asking(conn: sqlite3.Connection, key: str, fingerprint: str, retry: b
     if last_success_fingerprint(conn, key) == fingerprint:
         return False   # rien n'a bougé depuis le dernier passage réussi
     last = _last_runs(conn, key, s.agent_max_retries + 1)
+    # Échecs à la suite (quelle que soit l'empreinte) : délai qui double à chaque échec, puis arrêt
+    # après agent_max_retries + 1 échecs ; seul « Relancer » (Michael) repart alors (anti-boucle).
+    fails = 0
+    for r in last:
+        if r["ended_at"] is None or r["exit_code"] == 0:
+            break
+        fails += 1
+    if fails:
+        if fails > s.agent_max_retries:
+            return False
+        return db.age_seconds(last[0]["ended_at"]) > s.agent_backoff_s * (2 ** (fails - 1))
     if not last or last[0]["fingerprint"] != fingerprint:
         return True
     if last[0]["ended_at"] is None or not retry:
@@ -353,7 +364,7 @@ def outcome(run: dict) -> dict:
     if "not found" in body.lower() or "no such file" in body.lower():
         return {"state": "failed", "text": "échoué : une commande ou un fichier est introuvable"}
     last = body.splitlines()[-1][:160] if body else ""
-    return {"state": "failed", "text": "échoué" + (f" : {last}" if last else " sans message")}
+    return {"state": "failed", "text": "échoué" + (f" : {last}" if last else " : le lancement de l'agent a échoué")}
 
 
 def reap(conn: sqlite3.Connection) -> None:

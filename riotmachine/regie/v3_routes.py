@@ -128,8 +128,9 @@ class SeqUpdate(BaseModel):
 @router.post("/api/sequences/{seq_id}")
 def update_sequence(seq_id: int, body: SeqUpdate) -> dict[str, Any]:
     fields = {k: v for k, v in body.model_dump().items() if v is not None and k != "clear_offer"}
-    if body.clear_offer:
+    if body.clear_offer:   # retour au choix de la machine : offre et résolution reviennent à la recommandation
         fields["offer_key"] = None
+        fields["options"] = {**(fields.get("options") or {}), "resolution": None}
     try:
         return tournage.update_sequence(_conn(), seq_id, **fields)
     except ERRORS as exc:
