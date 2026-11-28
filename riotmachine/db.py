@@ -738,7 +738,7 @@ LATER_COLUMNS = {
               ("refs_ok", "INTEGER NOT NULL DEFAULT 0"),   # Michael confirme : pas de référence @ voulue
               ("looks_manual", "INTEGER NOT NULL DEFAULT 0")],   # tenue posée sans @ (scripte, panneau) : gardée
     # looks : clip_slug = le clip pour lequel la tenue a été créée (vide : tenue signature du personnage)
-    "looks": [("clip_slug", "TEXT"), ("name", "TEXT")],
+    "looks": [("clip_slug", "TEXT"), ("name", "TEXT"), ("description_en", "TEXT")],
     "blocks": [("look", "TEXT"),   # lumière et étalonnage communs aux plans du bloc
                ("validated", "INTEGER NOT NULL DEFAULT 0"),   # bloc validé par Michael : ses plans sont en production
                ("refs_checked", "INTEGER NOT NULL DEFAULT 1")],   # 0 : le scripte vérifie les références avant les visuels

@@ -158,7 +158,7 @@ def notify_reviews(conn: sqlite3.Connection) -> None:
 def _budget_alerts(conn: sqlite3.Connection) -> None:
     ratio = float(load_models().get("budget", {}).get("alert_ratio", 0.8))
     for c in db.rows(conn.execute("SELECT * FROM clips WHERE budget_usd IS NOT NULL AND stage!='done'").fetchall()):
-        spent = db.clip_cost(conn, c["slug"])
+        spent = production.clip_spent(conn, c["slug"])
         if c["budget_usd"] and spent >= ratio * c["budget_usd"]:
             notify.send_once(conn, f"budget-alert:{c['slug']}:{int(c['budget_usd'])}",
                              f"💸 <b>{c['title']}</b> : {spent:.2f} $ dépensés sur {c['budget_usd']:.0f} $ de budget.")
@@ -197,6 +197,60 @@ def wake_agents(conn: sqlite3.Connection) -> list[str]:
     return agents.launch_approved(conn)
 
 
+# --- Analyse du morceau : locale et gratuite, lancée à l'arrivée du morceau (B2) -------------
+
+_ANALYSING: set[str] = set()
+_ANALYSE_FAILED: dict[str, float] = {}
+ANALYSE_RETRY_S = 3600
+
+
+def analyse_todo(conn: sqlite3.Connection) -> list[str]:
+    """Clips dont le morceau est déposé mais pas encore analysé (ni fichier d'analyse, ni tempo)."""
+    out = []
+    for c in db.rows(conn.execute("SELECT slug, dir, song_path, bpm FROM clips WHERE stage!='done' AND bpm IS NULL "
+                                  "AND song_path IS NOT NULL").fetchall()):
+        song = production.absp(c["song_path"])
+        done = production.absp(f"{c['dir']}/work/analyse.json")
+        if song and song.is_file() and not (done and done.is_file()):
+            out.append(c["slug"])
+    return out
+
+
+def auto_analyse(conn: sqlite3.Connection, runner=None, background: bool = True) -> list[str]:
+    """Lance `analyse_song` pour chaque morceau arrivé, un à la fois, en tâche de fond (plusieurs minutes).
+    Un échec n'est retenté qu'après une heure et laisse une ligne au journal du clip."""
+    import threading
+    from . import analyse
+    runner = runner or analyse.analyse_song
+    started = []
+    if _ANALYSING:
+        return started
+    for slug in analyse_todo(conn):
+        if time.time() - _ANALYSE_FAILED.get(slug, 0) < ANALYSE_RETRY_S:
+            continue
+
+        def work(slug=slug) -> None:
+            db.set_actor("worker")
+            c2 = db.connect()
+            try:
+                runner(c2, slug)
+            except Exception as exc:
+                _ANALYSE_FAILED[slug] = time.time()
+                db.log_event(c2, slug, "error", f"Analyse du morceau impossible : {exc}"[:300])
+            finally:
+                _ANALYSING.discard(slug)
+                c2.close()
+
+        _ANALYSING.add(slug)
+        started.append(slug)
+        if background:
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            work()
+        break   # une analyse à la fois : le processeur est partagé
+    return started
+
+
 def tick(conn: sqlite3.Connection, wake: bool = True) -> dict:
     db.set_actor("worker")
     out = {"jobs_done": poll_jobs(conn), "spend_launched": production.run_approved_spend(conn),
@@ -220,6 +274,7 @@ def run_forever() -> None:
                 from . import provider_keys
                 provider_keys.reload()   # clés ajoutées ou changées depuis la régie
                 out = tick(conn)
+                auto_analyse(conn)
                 if out["jobs_done"] or out["auto_launched"] or out["spend_launched"] or out["agents"] or out["takes_sent"] or out["takes_back"]:
                     print(f"[{db.now()}] {out}", flush=True)
             except Exception:

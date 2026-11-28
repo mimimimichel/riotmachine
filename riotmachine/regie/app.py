@@ -65,7 +65,7 @@ def overview() -> dict[str, Any]:
     conn = _conn()
     clips = db.rows(conn.execute("SELECT * FROM clips ORDER BY updated_at DESC").fetchall())
     for c in clips:
-        c["cost_usd"] = round(db.clip_cost(conn, c["slug"]), 2)
+        c["cost_usd"] = round(_clip_cost(conn, c["slug"]), 2)
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status, COUNT(*) n FROM shots WHERE clip_slug=? AND deleted_at IS NULL GROUP BY status", (c["slug"],))}
         c["status_counts"] = counts
@@ -95,10 +95,11 @@ def overview() -> dict[str, Any]:
         c["progress"] = clip_progress(conn, c)
     todo = _todo(conn, clips, characters)
     jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
-    running = conn.execute("SELECT clip_slug FROM agent_runs WHERE ended_at IS NULL").fetchall()
+    running = _live_runs(conn)
     return {"clips": clips, "characters": characters, "jobs_running": jobs,
             "agents_running": [r["clip_slug"] for r in running],
-            "agents_pending": conn.execute("SELECT COUNT(*) FROM agent_queue WHERE status='pending'").fetchone()[0],
+            "agents_pending": (0 if agents_mod.get(conn, "agent_mode") == "auto" else
+                               conn.execute("SELECT COUNT(*) FROM agent_queue WHERE status='pending'").fetchone()[0]),
             "claude_today_usd": round(agents_mod.spent_today(conn), 2),
             "providers": routing.providers(), "spend": _spend_summary(conn), "todo": todo,
             "decisions": {"creative_n": sum(1 for t in todo if t.get("kind") not in ("spend", "legacy")),
@@ -174,7 +175,7 @@ def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any
             items.append(((ci, bn, 2, 0), {"label": f"{c['title']} : {blk(bn)}{e['name']}, {e['n']} image{'s' if e['n'] > 1 else ''} à garder ou écarter",
                                             "href": f"{base}/decors/ref/{e['slug']}", "block": e["bnum"], "kind": "ref"}))
     n_agents = conn.execute("SELECT COUNT(*) FROM agent_queue WHERE status='pending'").fetchone()[0]
-    if n_agents:
+    if n_agents and agents_mod.get(conn, "agent_mode") != "auto":   # en mode auto, aucun accord à donner
         items.append(((-1, 0, 0, 0), {"label": f"{n_agents} passage{'s' if n_agents > 1 else ''} d'agent Claude à accorder ou refuser",
                                        "href": "#/conso", "block": None, "kind": "agent"}))
     for ch in characters:
@@ -234,11 +235,59 @@ def _credits_view(conn) -> dict[str, dict]:
 # --- où en est chaque clip, et la prochaine étape (calculée sur l'état réel) --------------
 
 STEP_LABELS = [("brief", "Brief"), ("analyse", "Analyse"), ("decoupage", "Découpage"),
-               ("tournage", "Tournage"), ("derushage", "Dérushage"), ("montage", "Montage")]
+               ("visuels", "Visuels"), ("tournage", "Tournage"), ("derushage", "Dérushage"), ("montage", "Montage")]
 
 
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'s' if n > 1 else ''}"
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        return Path(f"/proc/{int(pid)}").exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _live_runs(conn, slug: str | None = None) -> list[dict]:
+    """Passages d'agent qui tournent vraiment : sans fin notée, processus vivant, délai maximal non dépassé.
+    Une ligne restée ouverte après un arrêt du worker ne compte pas."""
+    from ..settings import get_settings
+    out = []
+    q = "SELECT * FROM agent_runs WHERE ended_at IS NULL" + (" AND clip_slug=?" if slug else "")
+    for r in conn.execute(q, (slug,) if slug else ()).fetchall():
+        if r["pid"] and not _pid_alive(r["pid"]):
+            continue
+        if db.age_seconds(r["started_at"]) > get_settings().agent_timeout_s + 120:
+            continue
+        out.append(dict(r))
+    return out
+
+
+def _agent_failure(conn, slug: str) -> dict | None:
+    """Le dernier passage d'agent du clip a échoué et rien ne tourne ni n'attend : raison en clair, sinon None."""
+    if _live_runs(conn, slug):
+        return None
+    if conn.execute("SELECT 1 FROM agent_queue WHERE key=? AND status IN ('pending','approved')", (slug,)).fetchone():
+        return None
+    r = conn.execute("SELECT * FROM agent_runs WHERE clip_slug=? ORDER BY id DESC LIMIT 1", (slug,)).fetchone()
+    if not r or r["ended_at"] is None or r["exit_code"] in (0, None):
+        return None
+    why = agents_mod.outcome(dict(r))["text"]
+    for pre in ("échoué : ", "échoué"):
+        if why.startswith(pre):
+            why = why[len(pre):]
+            break
+    why = why.strip() or "L'agent n'a donné aucune explication."
+    why = why[0].upper() + why[1:]
+    return {"run_id": r["id"], "reason": why if why.endswith((".", "!", "?")) else why + "."}
+
+
+def _clip_cost(conn, slug: str) -> float:
+    """Dépense du clip en argent et en crédits : images et prises accordées (production.clip_spent)."""
+    return production.clip_spent(conn, slug, "cash") + production.clip_spent(conn, slug, "credits")
 
 
 def clip_progress(conn, c: dict) -> dict[str, Any]:
@@ -272,11 +321,20 @@ def clip_progress(conn, c: dict) -> dict[str, Any]:
     montage_dir = production.absp(f"{c.get('dir') or 'clips/' + slug}/montage")
     has_montage = bool(montage_dir and montage_dir.is_dir() and any(montage_dir.glob("montage-*.mp4")))
     brief_done = bool(c.get("brief_ready")) or n_shots > 0 or c["stage"] != "script"
-    analyse_done = c.get("bpm") is not None
+    ana_file = production.absp(f"{c.get('dir') or 'clips/' + slug}/work/analyse.json")
+    # l'analyse ne bloque rien dès que des plans existent : le découpage l'a déjà utilisée
+    analyse_done = c.get("bpm") is not None or n_shots > 0 or bool(ana_file and ana_file.is_file())
+    pending_vis = [r[0] for r in conn.execute(
+        "SELECT id FROM shots WHERE clip_slug=? AND deleted_at IS NULL AND status IN "
+        "('image_gen','image_qc','image_review','hd_todo','hd_gen','hd_qc','hd_review')", (slug,))]
+    waiting_vis = conn.execute(
+        "SELECT COUNT(*) FROM shots WHERE clip_slug=? AND deleted_at IS NULL AND status IN ('image_review','hd_review')",
+        (slug,)).fetchone()[0]
     dec_done = b_total > 0 and b_ok == b_total
     shoot_done = bool(shootable) and not todo_shoot and dec_done
     derush_done = shoot_done and n_derush == 0 and len(kept) >= len(shootable)
     done = {"brief": brief_done, "analyse": analyse_done, "decoupage": dec_done, "tournage": shoot_done,
+            "visuels": dec_done and not pending_vis,
             "derushage": derush_done, "montage": has_montage and derush_done}
 
     seq_names = {r["id"]: (r["num"], r["name"]) for r in conn.execute("SELECT id, num, name FROM sequences WHERE clip_slug=?", (slug,))}
@@ -302,6 +360,10 @@ def clip_progress(conn, c: dict) -> dict[str, Any]:
                "button": f"Valider le bloc {todo_blocks[0]}", "href": f"{base}/decoupage/avalider", "wait": False}
         if todo_shoot:
             extra = f"{_plural(len(todo_shoot), 'plan')} des blocs validés {'attendent' if len(todo_shoot) > 1 else 'attend'} leur tournage."
+    elif waiting_vis:
+        nxt = {"step": "visuels", "title": "Valider les visuels",
+               "text": f"{_plural(waiting_vis, 'visuel')} {'attendent' if waiting_vis > 1 else 'attend'} ton accord avant la vidéo.",
+               "button": "Voir les visuels", "href": f"{base}/plans", "wait": False}
     elif running:
         nxt = {"step": "tournage", "title": "La machine tourne", "text": f"{_plural(running, 'prise')} en cours chez le fournisseur. Rien à faire.",
                "button": "Voir le tournage", "href": f"{base}/tournage", "wait": True}
@@ -319,10 +381,15 @@ def clip_progress(conn, c: dict) -> dict[str, Any]:
     else:
         nxt = {"step": "montage", "title": "Revoir le montage", "text": "Le clip est monté. Tu peux le revoir ou le mettre à jour.",
                "button": "Revoir le montage", "href": f"{base}/tournage", "wait": False}
+    cur = frise_cur = nxt["step"]
+    if nxt.get("wait") and cur in ("analyse", "decoupage"):
+        fail = _agent_failure(conn, slug)
+        if fail:   # la machine attendait un agent qui a échoué : on le dit, avec une action
+            nxt = {"step": "agent_echec", "title": "L'agent n'a pas abouti", "text": fail["reason"],
+                   "button": "Relancer", "href": "#action:relancer-agent", "wait": False}
     if extra:
         nxt["extra"] = extra
-    cur = nxt["step"]
-    steps = [{"key": k, "label": lab, "state": "current" if k == cur else ("done" if done[k] else "todo")} for k, lab in STEP_LABELS]
+    steps = [{"key": k, "label": lab, "state": "current" if k == frise_cur else ("done" if done[k] else "todo")} for k, lab in STEP_LABELS]
     return {"next": nxt, "steps": steps, "blocks_total": b_total, "blocks_validated": b_ok, "shots_filmed": len(filmed),
             "shots_shootable": len(shootable), "to_derush": n_derush}
 
@@ -358,7 +425,7 @@ def budget_view() -> dict[str, Any]:
     conn = _conn()
     clips = db.rows(conn.execute("SELECT slug, title, budget_usd FROM clips ORDER BY updated_at DESC").fetchall())
     for c in clips:
-        c["cost_usd"] = round(db.clip_cost(conn, c["slug"]), 2)
+        c["cost_usd"] = round(_clip_cost(conn, c["slug"]), 2)
     return {"credits": _credits_view(conn), "clips": clips, "spend": _spend_summary(conn),
             "claude_today_usd": round(agents_mod.spent_today(conn), 2)}
 
@@ -583,8 +650,7 @@ def clip(slug: str) -> dict[str, Any]:
     snap["montages"] = [production.rel(p) for p in montages[-5:]][::-1]
     snap["events"] = db.rows(conn.execute(
         "SELECT * FROM events WHERE clip_slug=? ORDER BY id DESC LIMIT 30", (slug,)).fetchall())
-    snap["agent_running"] = bool(conn.execute(
-        "SELECT 1 FROM agent_runs WHERE clip_slug=? AND ended_at IS NULL", (slug,)).fetchone())
+    snap["agent_running"] = bool(_live_runs(conn, slug))   # vrai seulement si un passage tourne vraiment
     snap["providers"] = routing.providers()
     snap["progress"] = clip_progress(conn, snap)
     ana = production.absp(f"{snap['dir']}/work/analyse.json")

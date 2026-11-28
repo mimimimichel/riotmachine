@@ -514,7 +514,7 @@ def launch_character_asset(conn: sqlite3.Connection, slug: str, version: int, ki
                                     {"slug": slug, "version": version, "kind": kind, "label": label, "prompt": prompt,
                                      "ref_paths": ref_paths, "model_key": free_model},
                                     _hash(slug, version, kind, label, prompt, ref_paths, free_model),
-                                    f"{slug} v{version} : {kind} « {label} » ({image_models.get(free_model)['label']}, gratuit)",
+                                    f"{slug} v{version} : {ref_kind_label(kind)} « {label} » ({image_models.get(free_model)['label']}, gratuit)",
                                     free_model, wait, detail=prompt, character_slug=slug)
         return _launch_free_character(conn, v, kind, label, prompt, [p for p in refs if p.is_file()], free_model)
     image_urls = [fal.to_data_uri(p) for p in refs if p.is_file()]
@@ -526,7 +526,7 @@ def launch_character_asset(conn: sqlite3.Connection, slug: str, version: int, ki
                           {"slug": slug, "version": version, "kind": kind, "label": label, "prompt": prompt,
                            "ref_paths": ref_paths, "model_key": key},
                           _hash(slug, version, kind, label, prompt, ref_paths, key),
-                          f"{slug} v{version} : {kind} « {label} »", cost, mcfg, key,
+                          f"{slug} v{version} : {ref_kind_label(kind)} « {label} »", cost, mcfg, key,
                           detail=prompt, character_slug=slug)
     sub = providers.submit(mcfg, payload, kind="image", label=f"{slug} {kind} {label}")
     out = absp(v["dir"]) / kind / f"{slugify(label)}-{sub['request_id'][-6:]}.png"
@@ -1590,7 +1590,7 @@ def submit_brief(conn: sqlite3.Connection, slug: str) -> None:
         raise ProductionError("Saisis ton découpage ou dépose ton dossier de réalisation avant d'envoyer")
     with db.tx(conn):
         db.update(conn, "clips", slug, {"brief_ready": 1}, by="michael", reason="dossier envoyé au script-doctor")
-        db.log_event(conn, slug, "script", "Dossier envoyé au script doctor")
+        db.log_event(conn, slug, "script", "Dossier envoyé au scénariste")
 
 
 def clip_files(conn: sqlite3.Connection, slug: str) -> list[dict]:
@@ -2090,6 +2090,27 @@ def block_reference(conn: sqlite3.Connection, shot: dict) -> tuple[Path | None, 
     return ref, text
 
 
+REF_KIND_FR = {"canon": "tête de référence", "canon_body": "référence en pied", "sheet": "planche de référence",
+               "turnaround": "tour du personnage", "fullbody": "en pied", "expressions": "expressions",
+               "lighting": "éclairages", "details": "détails"}
+
+
+def ref_kind_label(kind: str) -> str:
+    return REF_KIND_FR.get(kind, kind)
+
+
+def clip_spent(conn: sqlite3.Connection, slug: str, funding: str = "cash") -> float:
+    """Dépense d'un clip : images (db.clip_cost) plus prises vidéo accordées. Une prise compte à son coût réel,
+    sinon à son estimation accordée ; une prise échouée ou bloquée ne compte que si un coût réel est relevé.
+    funding : 'cash' (argent) ou 'credits' (enveloppes de crédits) ; une prise gratuite ne compte pas."""
+    mark = "cash" if funding == "cash" else "reserve:%"
+    op = "=" if funding == "cash" else "LIKE"
+    r = conn.execute(
+        "SELECT COALESCE(SUM(COALESCE(cost_usd, CASE WHEN status IN ('failed','blocked') THEN 0 ELSE est_usd END)),0) "
+        f"FROM takes WHERE clip_slug=? AND funding {op} ?", (slug, mark)).fetchone()
+    return db.clip_cost(conn, slug, funding) + float(r[0] or 0)
+
+
 def _check_budget(conn: sqlite3.Connection, slug: str, extra: float, force: bool,
                   model_cfg: dict | None = None) -> None:
     clip = db.get_clip(conn, slug)
@@ -2098,7 +2119,7 @@ def _check_budget(conn: sqlite3.Connection, slug: str, extra: float, force: bool
         return
     if model_cfg and credits.funding_for(conn, model_cfg.get("provider", "fal"), extra) == "credits":
         return   # payé par des crédits : le budget en argent n'est pas touché
-    spent = db.clip_cost(conn, slug)
+    spent = clip_spent(conn, slug)
     if spent + extra > budget:
         raise BudgetError(
             f"Budget du clip dépassé : {spent:.2f} $ dépensés + {extra:.2f} $ estimés > {budget:.2f} $. "
@@ -3256,8 +3277,9 @@ def clip_snapshot(conn: sqlite3.Connection, slug: str, compact: bool = False) ->
     shots = db.rows(conn.execute("SELECT * FROM shots WHERE clip_slug=? AND deleted_at IS NULL ORDER BY num", (slug,)).fetchall())
     clip["casting"] = db.casting_for_clip(conn, slug)
     clip["deleted_shots"] = deleted_shots(conn, slug)
-    clip["cost_usd"] = round(db.clip_cost(conn, slug), 3)
-    clip["credits_used_usd"] = round(db.clip_cost(conn, slug, "credits"), 3)
+    clip["cost_cash_usd"] = round(clip_spent(conn, slug), 3)
+    clip["credits_used_usd"] = round(clip_spent(conn, slug, "credits"), 3)
+    clip["cost_usd"] = round(clip["cost_cash_usd"] + clip["credits_used_usd"], 3)   # tout ce qui est dépensé, prises accordées comprises
     clip["decors_pending"] = conn.execute(
         "SELECT COUNT(*) FROM elements e WHERE e.clip_slug=? AND NOT EXISTS (SELECT 1 FROM element_images i "
         "WHERE i.element_id=e.id AND i.status='kept' AND i.role='hd')", (slug,)).fetchone()[0]
