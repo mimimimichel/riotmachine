@@ -17,11 +17,19 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import os
+
 from . import db
 from .production import ProductionError, absp, studio
 
 
-def analyse_song(conn, slug: str, model: str = "small") -> dict[str, Any]:
+def whisper_language(lang: str | None = None) -> str | None:
+    """Langue des paroles pour Whisper : français par défaut ; « auto » (ou RIOT_ANALYSE_LANG=auto) la détecte."""
+    lang = (lang or os.environ.get("RIOT_ANALYSE_LANG") or "fr").strip().lower()
+    return None if lang in ("auto", "") else lang
+
+
+def analyse_song(conn, slug: str, model: str = "small", language: str | None = None) -> dict[str, Any]:
     clip = db.get_clip(conn, slug)
     song = absp(clip.get("song_path"))
     if not song or not song.is_file():
@@ -40,7 +48,7 @@ def analyse_song(conn, slug: str, model: str = "small") -> dict[str, Any]:
         y, sr = librosa.load(str(wav), sr=16000)
         tempo, beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
         wm = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=4)
-        segs, _ = wm.transcribe(str(wav), language="en", word_timestamps=True, beam_size=5,
+        segs, _ = wm.transcribe(str(wav), language=whisper_language(language), word_timestamps=True, beam_size=5,
                                 initial_prompt=lyrics[:800] or None)
         lines = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
                   "words": [{"w": w.word.strip(), "s": round(w.start, 2), "e": round(w.end, 2)} for w in s.words]}
