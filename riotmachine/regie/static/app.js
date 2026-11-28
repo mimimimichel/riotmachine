@@ -1,6 +1,6 @@
 "use strict";
 
-/* Régie Riot Machine — page unique, sans dépendance.
+/* Régie Riot Machine, page unique, sans dépendance.
    Pages : Studio (les clips), un clip (Plans, Dossier, Découpage, Journal),
    Personnages, Nouveau clip. Le détail d'un plan s'ouvre dans un panneau. */
 
@@ -437,6 +437,7 @@ window.addEventListener("hashchange", router);
 async function refreshSys() {
   try {
     const d = await api("/api/overview");
+    d.todo = (d.todo || []).filter((x) => x.kind !== "agent");   // un agent Claude n'attend plus d'accord : rien à faire pour Michael
     state.overview = d;
     const dec = document.getElementById("nav-dec-n");
     const n = decisionNotions(d).total;
@@ -638,7 +639,7 @@ function decisionsBanner(d) {
   const n = decisionNotions(d);
   if (!n.total) return `<a class="decbanner calm" href="#/decisions"><span>Rien n'attend ta décision.</span></a>`;
   const bits = [`<b>${moneyShort(n.usd)}</b> à engager`];
-  if (n.free) bits.push(`<b>${plural(n.free, "aperçu gratuit")}</b> en attente`);
+  if (n.free) bits.push(`<b>${plural(n.free, "aperçu gratuit", "aperçus gratuits")}</b> en attente`);
   if (n.creative) bits.push(`<b>${plural(n.creative, "choix créatif", "choix créatifs")}</b> à valider`);
   return `<a class="decbanner" href="#/decisions"><span class="decn">${n.total}</span>
     <span>${bits.join(" · ")}</span><span class="spacer"></span><span class="go-link">Voir les décisions →</span></a>`;
@@ -3450,7 +3451,7 @@ function spendRows(list) {
   return `<div class="spendbox">
     <p><b>En attente de ton accord</b> : ${list.length} image${list.length > 1 ? "s" : ""}, environ ${money(total)}
       (${list.every((r) => r.free || !r.est_usd) ? "gratuit" : list.every((r) => r.funding === "credits") ? "payé sur les crédits gratuits" : "payé en argent"}).</p>
-    <ul class="hint">${list.slice(0, 8).map((r) => `<li>${esc(r.label)} · ${money(r.est_usd)}</li>`).join("")}${list.length > 8 ? `<li>…</li>` : ""}</ul>
+    <ul class="hint">${list.slice(0, 8).map((r) => `<li>${esc(humanLabel(r.label))} · ${money(r.est_usd)}</li>`).join("")}${list.length > 8 ? `<li>…</li>` : ""}</ul>
     <div class="row"><button class="btn go" data-spenddo="approve" data-ids="${list.map((r) => r.id).join(",")}">Générer · ${list.every((r) => r.free || !r.est_usd) ? "0 $" : money(total)}</button>
       <button class="btn" data-spenddo="refuse" data-ids="${list.map((r) => r.id).join(",")}">Annuler</button></div></div>`;
 }
@@ -3971,8 +3972,32 @@ const ACTION_LABEL = { image: "Aperçu image", image_hd: "Visuel HD", canon_hd: 
 
 async function showSpend(focus) { return showDecisions(focus); }
 
+/* Un libellé de dépense vient de la machine avec ses identifiants : on le dit en français. */
+const SPEND_KIND_WORDS = { canon_body: "canon en pied", canon_draft: "brouillon de canon", canon: "canon tête", sheet: "feuille de personnage",
+  turnaround: "vue sous un angle", fullbody: "photo en pied", expressions: "expressions", lighting: "lumière", details: "détail" };
+function humanLabel(t) {
+  let x = String(t || "");
+  x = x.replace(/\b[a-z]+(?:_[a-z]+)*\b(?= «)/g, (k) => SPEND_KIND_WORDS[k] || k.replace(/_/g, " "));
+  x = x.replace(/« ([a-z0-9]+(?:-[a-z0-9]+)+) »/g, (_, w) => `« ${w.replace(/-/g, " ")} »`);
+  return x.replace(/(canon en pied|canon tête) « (en pied|tête) »/, "$1");
+}
+const CLAUDE_WORK = { "/prod": "production", "/casting": "casting" };
+const minutesOf = (r) => { const a = Date.parse(r.started_at), b = Date.parse(r.ended_at); return a && b ? Math.max(1, Math.round((b - a) / 60000)) : null; };
+/* Les passages des agents Claude se montrent comme une information, sans bouton. */
+async function claudeRunsInfo() {
+  let c; try { c = await api("/api/conso"); } catch (e) { return ""; }
+  const titles = Object.fromEntries(((state.overview || {}).clips || []).map((k) => [k.slug, k.title]));
+  const lines = (c.runs || []).filter((r) => r.ended_at && minutesOf(r) !== null).slice(0, 5).map((r) => {
+    const work = CLAUDE_WORK[(r.command || "").split(" ")[0]];
+    return `<li>L'agent ${work ? "de " + work : "Claude"} a tourné ${minutesOf(r)} min sur ${esc(titles[r.key] || "un clip")}${r.cost_usd != null ? ` (${money(r.cost_usd)})` : ""}.</li>`;
+  });
+  return lines.length ? `<details class="fold"><summary>Derniers passages des agents Claude</summary><ul class="hint">${lines.join("")}</ul></details>` : "";
+}
+
 async function showDecisions(focus) {
   const d = await api("/api/decisions");
+  d.creative = (d.creative || []).filter((x) => x.kind !== "agent");
+  const claudeInfo = await claudeRunsInfo();
   const gkey = (r) => r.clip_slug ? `clip:${r.clip_slug}` : `perso:${r.character_slug || ""}`;
   const gname = (r) => r.clip_slug ? (r.clip_title || "Clip") : (r.character_name || "Personnage");
   const groupBy = (list) => {
@@ -3995,7 +4020,7 @@ async function showDecisions(focus) {
     const ids = r.ids.join(",");
     return `
     <div class="spend-item">
-      <div class="row"><b>${esc(r.label)}</b><span class="spacer"></span><span class="spend-cost">${cost(r)}</span></div>
+      <div class="row"><b>${esc(humanLabel(r.label))}</b><span class="spacer"></span><span class="spend-cost">${cost(r)}</span></div>
       <p class="hint">${esc(ACTION_LABEL[r.action] || r.action)} · ${esc(r.model_label || "")} · ${r.free ? "gratuit" : esc(FUNDING_LABEL[r.funding] || r.funding)}</p>
       ${dead ? `<p class="hint" style="color:var(--amber)">⚠ ${esc(r.model_label)} : limite du jour atteinte, ce lancement échouerait.</p>
         <div class="row" style="gap:8px">${alts.length ? alts.slice(0, 2).map((m) => `<button class="btn small go" data-spendmodel="${r.id}:${esc(m.id)}" title="${esc(m.limites || "")}">Passer sur ${esc(m.label)}</button>`).join("")
@@ -4018,7 +4043,7 @@ async function showDecisions(focus) {
     }).join("");
     return `<div class="dsec"><h2>${title}</h2>${hint ? `<p class="hint">${hint}</p>` : ""}${groups}</div>`;
   };
-  const recent = d.recent.slice(0, 10).map((r) => `<li>${esc(r.label.replace("aperçu image", "aperçu image"))} · ${money(r.est_usd)} · <i>${esc({approved: "accordée, lancement en cours", refused: "non lancée", done: "lancée", failed: "échec : " + (r.note || "")}[r.status] || r.status)}</i></li>`).join("");
+  const recent = d.recent.slice(0, 10).map((r) => `<li>${esc(humanLabel(r.label))} · ${money(r.est_usd)} · <i>${esc({approved: "accordée, lancement en cours", refused: "non lancée", done: "lancée", failed: "échec : " + (r.note || "")}[r.status] || r.status)}</i></li>`).join("");
   const creative = d.creative.length ? `<div class="dsec"><h2>Créatif : à valider</h2>
       <p class="hint">Ce qui attend ton regard ou ton choix. Chaque ligne mène à l'endroit exact.</p>
       <ul class="declist">${d.creative.map((x) => `<li><a href="${x.href}" data-todo="${esc(x.href)}">${led("review")}<span>${esc(x.label)}</span><span class="go-link">Ouvrir →</span></a></li>`).join("")}</ul></div>` : "";
@@ -4043,6 +4068,7 @@ async function showDecisions(focus) {
       ${section("Aperçus gratuits en attente", d.free, "Aucune dépense : ces aperçus sont générés par des modèles gratuits, mais ils attendent quand même ton accord.")}
       ${!nPaid && !nFree && !nCr ? `<p class="empty">Rien n'attend ta décision.</p>` : ""}
       ${recent ? `<details class="fold"><summary>Dernières décisions</summary><ul class="hint">${recent}</ul></details>` : ""}
+      ${claudeInfo}
       ${legacy}
     </div>`;
   // R-F4 : une ligne mène à l'endroit exact ; la régie mémorise d'où l'on vient pour y revenir
@@ -4125,7 +4151,7 @@ async function budgetTop() {
       <section class="panel stack"><h2>Dépenses par clip</h2>
         <ul class="statlist">${b.clips.map((c) => `<li><a href="#/clip/${encodeURIComponent(c.slug)}"><b>${esc(c.title)}</b></a><span class="spacer"></span>
           <span class="mono">${money(c.cost_usd)}${c.budget_usd ? ` sur ${money(c.budget_usd)}` : ""}</span></li>`).join("")}</ul>
-        <p class="hint">${moneyShort(b.spend.to_commit_usd)} à engager, ${plural(b.spend.free_n, "aperçu gratuit")} en attente : voir <a href="#/decisions">Décisions</a>.</p></section>
+        <p class="hint">${moneyShort(b.spend.to_commit_usd)} à engager, ${plural(b.spend.free_n, "aperçu gratuit", "aperçus gratuits")} en attente : voir <a href="#/decisions">Décisions</a>.</p></section>
     </div>`;
   const view = document.getElementById("view");
   if (!view.querySelector("#budget-top")) {
