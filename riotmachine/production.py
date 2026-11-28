@@ -284,11 +284,16 @@ def grant_free_spends(conn: sqlite3.Connection) -> int:
     """Une demande gratuite en attente (brouillon d'un fournisseur déclaré gratuit) n'a pas à attendre Michael :
     le code l'accorde (decided_by « code:gratuit ») et le worker la lance. Les demandes payantes restent en attente."""
     pend = [dict(r) for r in conn.execute("SELECT * FROM spend_requests WHERE status='pending'").fetchall()]
-    ids = []
+    ids, dups, seen = [], [], set()
     for r in pend:
         free = _free_model_of(r) if r["action"] in SPEND_MODEL_ARG else None
         if not free:
             continue
+        twin = (r["action"], r["shot_id"], r["character_slug"], r["label"], r["model_key"])
+        if twin in seen:   # même demande en double : une seule part, l'autre est écartée
+            dups.append(r["id"])
+            continue
+        seen.add(twin)
         wait = _free_quota_wait(conn, free)
         if wait:   # quota épuisé : la demande reste visible avec sa raison, Michael peut changer de modèle gratuit
             if r["note"] != wait:
@@ -300,6 +305,9 @@ def grant_free_spends(conn: sqlite3.Connection) -> int:
         return 0
     with db.tx(conn):
         _ensure_decided_by(conn)
+        for i in dups:
+            conn.execute("UPDATE spend_requests SET status='refused', decided_by='code:gratuit', decided_at=?, "
+                         "note='doublon d une demande gratuite déjà lancée' WHERE id=? AND status='pending'", (db.now(), i))
         for i in ids:
             conn.execute("UPDATE spend_requests SET status='approved', decided_by='code:gratuit', decided_at=?, "
                          "note=COALESCE(note, 'accordée par le code : brouillon gratuit') WHERE id=? AND status='pending'",

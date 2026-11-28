@@ -19,6 +19,7 @@ def shot(studio, monkeypatch):
     conn.execute("UPDATE blocks SET validated=1 WHERE clip_slug=?", ("libre",))
     sid = conn.execute("SELECT id FROM shots").fetchone()["id"]
     production.update_shot(conn, sid, image_prompt="x")
+    monkeypatch.setattr(production, "BACKGROUND", False)   # importer la régie le met à True pour toute la suite
     monkeypatch.setattr(providers, "simulated", lambda provider="fal": False)
     monkeypatch.setattr(routing, "provider_has_key", lambda key: True)
     monkeypatch.setattr(production.routing, "provider_usable", lambda key: True)
