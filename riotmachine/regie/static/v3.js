@@ -132,7 +132,7 @@ function montageInner(m, always, title) {
   return `<div class="row"><h2>${esc(title || "Dernier montage")}</h2>${pill(lab, cls)}<span class="spacer"></span>
       <button class="btn small go" data-mbuild ${m.running ? "disabled" : ""}>${m.running ? "Montage en cours…" : "Mettre à jour le montage"}</button></div>
     ${m.error ? `<p class="alert bad">${esc(m.error)}</p>` : ""}
-    ${m.path ? `<video controls playsinline preload="metadata" src="${media(m.path)}?t=${encodeURIComponent(m.built_at || "")}" style="width:100%"></video>
+    ${m.path ? `<video controls playsinline preload="metadata" src="${String(m.path).startsWith("/") ? m.path : media(m.path)}?t=${encodeURIComponent(m.built_at || "")}" style="width:100%"></video>
       <p class="hint">${kept} plan${kept > 1 ? "s" : ""} gardé${kept > 1 ? "s" : ""} sur ${+m.shots || 0} ; les autres sont des cartons. ${stale ? "Une décision est arrivée depuis ce montage : mets-le à jour." : "Le montage suit chaque décision."}</p>`
       : `<p class="hint">${m.running ? "Le montage se prépare, il apparaît dans une à deux minutes." : "Pas encore de montage."}</p>`}`;
 }
