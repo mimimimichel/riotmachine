@@ -50,6 +50,8 @@ def shoot(conn: sqlite3.Connection, seq_id: int, accepted_usd: float, take_ns: l
     if not plan or not plan["takes"]:
         if any(x.get("state") == "en_tournage" for x in view["shots"]):
             raise ShootError("Ces plans sont déjà en cours de tournage : attends leur retour.")
+        if view.get("zones"):
+            raise ShootError(view["zones"][0]["text"])
         raise ShootError("Aucune prise à tourner dans cette séquence.")
     if plan["blocking"]:
         raise ShootError("Des points bloquants restent à régler (en rouge sur la page de la séquence).")
@@ -211,11 +213,22 @@ def poll_running(conn: sqlite3.Connection) -> int:
             conn.execute("UPDATE takes SET status='done', path=?, cost_usd=est_usd, error=NULL, updated_at=? WHERE id=?",
                          (production.rel(dest), db.now(), t["id"]))
             _after_done(conn, t)
+            _place_cuts(conn, t["id"])
             done += 1
         except Exception as exc:   # réseau : on réessaie au tour suivant
             # updated_at reste celui du départ : il mesure le délai sans réponse
             conn.execute("UPDATE takes SET error=? WHERE id=?", (f"suivi : {exc}"[:500], t["id"]))
     return done
+
+
+def _place_cuts(conn: sqlite3.Connection, take_id: int) -> None:
+    """R-H14 : les fenêtres d'une prise multi-plans se placent sur ses coupes réelles, sans rien demander à Michael
+    quand l'écart reste dans la tolérance. Un échec de mesure ne bloque jamais l'arrivée de la prise."""
+    from . import derush
+    try:
+        derush.place_windows(conn, take_id)
+    except Exception as exc:
+        conn.execute("UPDATE takes SET error=? WHERE id=?", (f"coupes non mesurées : {exc}"[:300], take_id))
 
 
 def _after_done(conn: sqlite3.Connection, t: dict) -> None:

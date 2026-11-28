@@ -7,7 +7,11 @@ remet le plan dans le prochain plan de tournage, qui affiche son coût.
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from . import db, tournage
@@ -135,7 +139,14 @@ def view(conn: sqlite3.Connection, seq_id: int) -> dict[str, Any]:
                                "take_duration": p["duration_s"], "form": p["form"], "offer": p["offer_key"],
                                "cost_usd": p["cost_usd"] if p["cost_usd"] is not None else p["est_usd"],
                                "error": p["error"]} for p in pairs]})
-    return {"sequence": seq, "shots": out, "song_path": clip.get("song_path"),
+    reports: dict[int, list] = {}
+    for sh in out:
+        for tk in sh["takes"]:
+            if tk["take_id"] not in reports:
+                reports[tk["take_id"]] = (cut_report(conn, tk["take_id"]) or {}).get("alerts", [])
+            tk["cut_alerts"] = [a for a in reports[tk["take_id"]] if a["shot_id"] == sh["id"]]
+    zs = [z for z in tournage.zones(conn, seq["clip_slug"]) if seq_id in z["sequence_ids"]]
+    return {"sequence": seq, "shots": out, "zones": zs, "song_path": clip.get("song_path"),
             "motives": [{"key": k, **v} for k, v in MOTIVES.items()], "motive_optional": True,
             "motive_default": "autre"}
 
@@ -172,6 +183,122 @@ def set_window(conn: sqlite3.Connection, take_id: int, shot_id: int, t_in: float
                      (t_in, round(t_in + need, 2), speed, take_id, shot_id))
         _log(conn, shot_id, f"fenetre:{take_id}", f"{p['t_in']}@{p['speed']}", f"{t_in}@{speed}", "fenêtre réglée")
     return {"t_in": t_in, "t_out": round(t_in + need, 2), "speed": speed}
+
+
+# --- coupes d'une prise multi-plans (R-H14, PRODUCTION-PLANS §8) --------------------------------
+
+CUT_TOLERANCE_S = 0.3     # au-delà, la coupe réelle est signalée
+SCENE_THRESHOLD = 0.3
+
+
+def detect_cuts(path: str | Path, threshold: float = SCENE_THRESHOLD) -> list[float]:
+    """Instants (s) des changements de plan détectés par ffmpeg (scene detection). Aucun modèle, aucun fournisseur."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-an",
+                        "-vf", f"select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg : {r.stderr.strip()[-200:]}")
+    return sorted(round(float(m), 3) for m in re.findall(r"pts_time:([0-9.]+)", r.stderr))
+
+
+def _speed_for(span: float, dur: float) -> float | None:
+    """Vitesse (0,9 à 1,1) qui fait tenir la durée voulue dans l'espace entre deux coupes, sinon None."""
+    if dur <= 0:
+        return None
+    sp = round(span / dur, 3)
+    return sp if SPEED_MIN - 1e-6 <= sp <= SPEED_MAX + 1e-6 else None
+
+
+def _fr(x: float) -> str:
+    return f"{x:.1f}".replace(".", ",")
+
+
+def production_path(rel: str) -> Path:
+    from . import production
+    return production.absp(rel)
+
+
+def place_windows(conn: sqlite3.Connection, take_id: int, cuts: list[float] | None = None) -> dict:
+    """Place la fenêtre de chaque plan d'une prise multi-plans sur les coupes réelles de la vidéo.
+
+    Écart de 0,3 s ou moins : la fenêtre est posée seule, rien n'est demandé. Au-delà : le plan est signalé avec deux
+    issues (ajuster la vitesse si elle reste entre 0,9 et 1,1, ou refaire). Une fenêtre déjà jugée par Michael ne bouge pas.
+    """
+    t = db.row(conn.execute("SELECT * FROM takes WHERE id=?", (take_id,)).fetchone())
+    pairs = db.rows(conn.execute("SELECT ts.*, s.t_start, s.t_end FROM take_shots ts JOIN shots s ON s.id=ts.shot_id "
+                                 "WHERE ts.take_id=? ORDER BY ts.ord", (take_id,)).fetchall())
+    if not t or len(pairs) < 2 or t["status"] != "done":
+        return {"status": "seul", "alerts": [], "windows": []}
+    if any(p["verdict"] for p in pairs):
+        return {"status": "juge", "alerts": [], "windows": []}
+    if cuts is None:
+        try:
+            cuts = detect_cuts(production_path(t["path"]))
+        except Exception as exc:    # fichier absent ou illisible : les fenêtres prévues restent, rien ne casse
+            return {"status": "non_mesure", "error": str(exc)[:200], "alerts": [], "windows": []}
+    dur_take = float(t["duration_s"] or 0)
+    planned = [float(p["t_in"]) for p in pairs[1:]]
+    avail = sorted(cuts)
+    found: list[float | None] = []
+    for pl in planned:
+        near = [c for c in avail if abs(c - pl) <= 1.5]
+        c = min(near, key=lambda x: abs(x - pl)) if near else None
+        if c is not None:
+            avail.remove(c)
+        found.append(c)
+    starts = [float(pairs[0]["t_in"])] + [f if f is not None else pl for f, pl in zip(found, planned)]
+    ends = starts[1:] + [dur_take]
+    windows, alerts = [], []
+    with db.tx(conn):
+        for i, p in enumerate(pairs):
+            want = round(float(p["t_end"]) - float(p["t_start"]), 3)
+            span = round(ends[i] - starts[i], 3)
+            gap = None if i == 0 or found[i - 1] is None else round(abs(found[i - 1] - planned[i - 1]), 3)
+            speed, t_in = 1.0, round(starts[i], 2)
+            out = round(t_in + want, 2)
+            if i > 0 and found[i - 1] is None:
+                alerts.append({"shot_id": p["shot_id"], "kind": "coupe_absente",
+                               "text": "Aucune coupe trouvée près du moment prévu : la fenêtre prévue est gardée."})
+            elif gap is not None and gap > CUT_TOLERANCE_S:
+                sp = _speed_for(span, want)
+                sp_txt = f"{sp:.2f}".replace(".", ",") if sp else ""
+                alerts.append({"shot_id": p["shot_id"], "kind": "ecart", "gap_s": gap, "speed": sp,
+                               "text": (f"La coupe est tombée à {_fr(starts[i])} s au lieu de {_fr(planned[i - 1])} s "
+                                        f"(écart de {_fr(gap)} s). "
+                                        + (f"Régler la vitesse à {sp_txt} fait tenir le plan, ou refaire." if sp
+                                           else "La vitesse ne rattrape pas l'écart : refaire le plan.")),
+                               "choices": ["vitesse", "refaire"] if sp else ["refaire"]})
+            if want > span + 0.01 and span > 0:
+                sp = _speed_for(span, want)
+                if sp:
+                    speed = sp
+                out = round(t_in + (span if not sp else want * sp), 2)
+            windows.append({"shot_id": p["shot_id"], "t_in": t_in, "t_out": out, "speed": speed, "gap_s": gap})
+            conn.execute("UPDATE take_shots SET t_in=?, t_out=?, speed=? WHERE take_id=? AND shot_id=?",
+                         (t_in, out, speed, take_id, p["shot_id"]))
+            if (t_in, out) != (round(float(p["t_in"]), 2), round(float(p["t_out"]), 2)):
+                _log(conn, p["shot_id"], f"fenetre:{take_id}", f"{p['t_in']}-{p['t_out']}", f"{t_in}-{out}",
+                     "fenêtre placée sur la coupe détectée")
+        res = {"status": "place", "cuts": cuts, "windows": windows, "alerts": alerts}
+        conn.execute("INSERT INTO changes (table_name, row_id, field, old, new, author, reason, created_at) "
+                     "VALUES ('takes', ?, 'coupes', NULL, ?, ?, 'coupes détectées', ?)",
+                     (str(take_id), json.dumps(res, ensure_ascii=False), db.actor(), db.now()))
+    return res
+
+
+def cut_report(conn: sqlite3.Connection, take_id: int) -> dict | None:
+    """Dernier relevé des coupes d'une prise (fenêtres placées, écarts signalés)."""
+    r = conn.execute("SELECT new FROM changes WHERE table_name='takes' AND row_id=? AND field='coupes' "
+                     "ORDER BY id DESC LIMIT 1", (str(take_id),)).fetchone()
+    return json.loads(r["new"]) if r else None
+
+
+def abandon(conn: sqlite3.Connection, shot_id: int, note: str = "") -> dict:
+    """Michael abandonne un plan depuis le dérushage (« Impossible à tourner »). Les voisins ne bougent pas ; la zone
+    laissée devient « à résoudre » et bloque seulement le tournage de ses plans voisins (R-H25)."""
+    r = tournage.abandon_shot(conn, shot_id, note)
+    r["zone_text"] = r["zones"][0]["text"] if r["zones"] else ""
+    return r
 
 
 def keep(conn: sqlite3.Connection, take_id: int, shot_id: int) -> dict:
