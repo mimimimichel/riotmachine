@@ -836,6 +836,15 @@ def apply_sequence_proposal(conn: sqlite3.Connection, slug: str, proposal: list[
                 num = conn.execute("SELECT COALESCE(MAX(num),0)+1 FROM sequences WHERE clip_slug=?", (slug,)).fetchone()[0]
                 cur = conn.execute("INSERT INTO sequences (clip_slug, num, name, created_at, updated_at) VALUES (?,?,?,?,?)",
                                    (slug, num, (it.get("name") or "Séquence").strip(), db.now(), db.now()))
+                # la nouvelle séquence hérite de la fiche, de l'offre et des tenues de la séquence d'où vient
+                # la majorité de ses plans : Michael ne perd pas ce qu'il avait écrit
+                srcs = [live[s]["sequence_id"] for s in it["shot_ids"] if live[s]["sequence_id"]]
+                if srcs:
+                    src = max(set(srcs), key=srcs.count)
+                    r = conn.execute("SELECT fiche, offer_key, options FROM sequences WHERE id=?", (src,)).fetchone()
+                    if r:
+                        conn.execute("UPDATE sequences SET fiche=?, offer_key=?, options=? WHERE id=?",
+                                     (r["fiche"], r["offer_key"], r["options"], cur.lastrowid))
                 target.append((it, cur.lastrowid))
                 result["created"].append(cur.lastrowid)
         for it, seq_id in target:

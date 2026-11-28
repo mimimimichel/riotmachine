@@ -456,7 +456,7 @@ async function renderDerush(box, clip, id) {
   const motLabel = (k) => (d.motives.find((m) => m.key === k) || { label: k }).label;
   const mot = d.motives.map((m) => `<option value="${m.key}">${esc(m.label)}</option>`).join("");
   const nextOpts = (s, cur) => {
-    const list = Array.isArray(s.next_options) ? s.next_options : [];
+    const list = Array.isArray(s.next_options || s.redo_options) ? (s.next_options || s.redo_options) : [];
     if (!list.length || !(cur && cur.verdict === "redo" || s.state === "a_refaire")) return "";
     return `<div class="stack"><b>Suite possible</b><div class="row">${list.map((o, i) => {
       const o2 = typeof o === "string" ? { label: o } : o;
@@ -551,7 +551,7 @@ const post = async (take, shot, json, msg) => {
   }));
   box.querySelectorAll("[data-next]").forEach((b) => b.addEventListener("click", async () => {
     const [sh, i] = b.dataset.next.split(":");
-    const o = ((d.shots.find((x) => String(x.id) === sh) || {}).next_options || [])[+i];
+    const shot = d.shots.find((x) => String(x.id) === sh) || {}; const o = (shot.next_options || shot.redo_options || [])[+i];
     b.disabled = true;
     try {
       if (o && typeof o === "object" && o.offer) await api(`/api/sequences/${id}`, { json: { offer_key: o.offer } });

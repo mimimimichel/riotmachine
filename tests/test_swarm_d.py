@@ -6,14 +6,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from riotmachine import cli, montage, prises, tournage
-from riotmachine.regie import app as regie_app
-
-STATIC = Path(regie_app.__file__).parent / "static"
+# la régie s'importe dans les tests seulement : son import met production.BACKGROUND à True pour toute la suite
+STATIC = Path(__file__).resolve().parent.parent / "riotmachine" / "regie" / "static"
 
 
 @pytest.fixture
 def client(studio):
     cli.main(["init"])
+    from riotmachine import production
+    from riotmachine.regie import app as regie_app
+    production.BACKGROUND = False
     return TestClient(regie_app.app)
 
 
