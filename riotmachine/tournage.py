@@ -311,12 +311,42 @@ def _objects(conn: sqlite3.Connection, shots: list[dict]) -> list[dict]:
         return []
     marks = ",".join("?" * len(ids))
     out = []
-    for e in conn.execute(f"SELECT DISTINCT e.kind, e.name, COALESCE(NULLIF(e.prompt,''), e.description) AS d "
+    for e in conn.execute(f"SELECT DISTINCT e.id, e.kind, e.name, COALESCE(NULLIF(e.prompt,''), e.description) AS d, "
+                          f"(COALESCE(e.prompt,'')!='') AS has_en "
                           f"FROM shot_elements se JOIN elements e ON e.id=se.element_id WHERE se.shot_id IN ({marks}) "
                           f"AND e.kind IN ('objet','decor') ORDER BY e.kind DESC, e.name", ids):
         if e["d"]:
             out.append({"block": "Objets" if e["kind"] == "objet" else "Décor", "who": e["name"],
-                        "source": "référentiel", "text": f"{e['name']}: {e['d'].strip()}"})
+                        "source": "référentiel", "text": f"{e['name']}: {e['d'].strip()}",
+                        "element_id": e["id"], "kind": e["kind"], "field": "prompt" if e["has_en"] else "description"})
+    return out
+
+
+FR_WORDS = {"le", "la", "les", "des", "un", "une", "du", "de", "et", "est", "avec", "dans", "sur", "pour", "qui",
+            "au", "aux", "elle", "il", "ils", "son", "sa", "ses", "par", "pas", "ne", "se", "ce", "cette", "plan"}
+FR_ACCENTS = re.compile(r"[àâçéèêëîïôùûœ]", re.I)
+
+
+def is_french(text: str | None) -> bool:
+    """Texte probablement en français : une lettre accentuée, ou au moins deux mots outils français. Pas de modèle."""
+    t = text or ""
+    if FR_ACCENTS.search(t):
+        return True
+    words = re.findall(r"[a-zà-ÿ']+", t.lower())
+    return sum(1 for w in words if w in FR_WORDS) >= 2
+
+
+def fr_fields(blocks_and_shots: list[dict]) -> list[dict]:
+    """Textes non anglais qui partent dans un prompt anglais (à signaler à l'écran, jamais traduits par un modèle)."""
+    out, seen = [], set()
+    for b in blocks_and_shots:
+        if not b.get("fr"):
+            continue
+        k = (b["kind"], b["who"], b.get("shot_id"))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(b)
     return out
 
 
@@ -336,12 +366,15 @@ def build_prompt(conn: sqlite3.Connection, seq: dict, take: dict, shots_by_id: d
     blocks = _identity(conn, seq["clip_slug"], shots) + _objects(conn, shots)
     if seq.get("fiche"):
         blocks.append({"block": "Séquence", "who": seq["name"], "source": "fiche de séquence", "text": seq["fiche"].strip()})
+    for b in blocks:
+        b["lang"] = "fr" if is_french(b["text"]) else "en"
     per_shot = []
     for w in take["shots"]:
         s = shots_by_id[w["shot_id"]]
         per_shot.append({"shot_id": s["id"], "num": s["num"], "t_in": w["t_in"], "t_out": w["t_out"],
                          "action": shot_action(conn, s), "camera": _camera(s),
-                         "action_source": "toi" if s.get("action_edited") else "prompteur" if s.get("action_en") else "prompt détaillé du plan"})
+                         "action_source": "toi" if s.get("action_edited") else "prompteur" if s.get("action_en") else "prompt détaillé du plan",
+                         "lang": "fr" if is_french(shot_action(conn, s)) else "en"})
     dialect = o.get("dialect", "generic")
     head = "\n".join(b["text"] for b in blocks)
     if len(per_shot) == 1:
@@ -364,7 +397,30 @@ def build_prompt(conn: sqlite3.Connection, seq: dict, take: dict, shots_by_id: d
 
 # --- vue d'une séquence ------------------------------------------------------------
 
-def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True) -> dict:
+def _fr_list(conn: sqlite3.Connection, plan: dict) -> list[dict]:
+    """Textes en français qui partent dans les prompts de ce plan de tournage (`fr_fields`)."""
+    rows: list[dict] = []
+    for t in plan["takes"]:
+        pr = t.get("prompt") or {}
+        for b in pr.get("blocks", []):
+            if b.get("lang") == "fr":
+                kind = {"Décor": "decor", "Objets": "objet", "Identité": "identite", "Tenue": "tenue",
+                        "Séquence": "sequence"}.get(b["block"], "autre")
+                rows.append({"fr": True, "kind": kind, "who": b["who"], "element_id": b.get("element_id"),
+                             "field": b.get("field") or ("fiche" if kind == "sequence" else "référentiel"),
+                             "take": t["n"], "excerpt": b["text"][:90],
+                             "fix": ("Remplir une fois le champ anglais de ce décor ou objet (agent décorateur)."
+                                     if b.get("element_id") else "Texte du référentiel : à écrire en anglais à la source.")})
+        for sh in pr.get("shots", []):
+            if sh.get("lang") == "fr":
+                rows.append({"fr": True, "kind": "action", "who": f"plan {sh['num']}", "element_id": None,
+                             "shot_id": sh["shot_id"], "field": "action_en", "take": t["n"], "excerpt": sh["action"][:90],
+                             "fix": "Le prompteur écrit l'action en anglais une fois (champ action du plan)."})
+    return fr_fields(rows)
+
+
+def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True, *,
+                  offers: list[dict] | None = None, reserves: dict | None = None) -> dict:
     from . import derush
     seq = seq_row(conn, seq_id)
     shots = seq_shots(conn, seq_id)
@@ -373,16 +429,21 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True) ->
         x["state_label"] = derush.STATE_LABEL[x["state"]]
     # le plan de tournage ne porte que les plans qui ont besoin d'une prise (jamais tournés, à refaire, bloqués)
     shootable = [s for s in shots if s["shootable"] and s["state"] in ("pret", "a_refaire", "bloque")]
-    offers = cat.offers()
-    reserves = cat.reserves(conn)
+    offers = offers if offers is not None else cat.offers()
+    reserves = reserves if reserves is not None else cat.reserves(conn)
     quality = _quality(conn, seq["clip_slug"])
     opts = {k: v for k, v in seq["options"].items() if k in ("mode", "start_image")}
-    ranked = []
+    ranked, best_q = [], []
     for o in offers:
         has_refs = bool(pick_refs(ref_candidates(conn, seq, shootable, o["provider"]), 3, None)) if detail else True
         ranked.append(planner.plan_sequence(shootable, o, quality=quality, options=opts, reserves=reserves,
                                             profile=seq.get("profile"), has_refs=has_refs))
+        if detail and quality != "final":
+            best_q.append(planner.plan_sequence(shootable, o, quality="final", options=opts, reserves=reserves,
+                                                profile=seq.get("profile"), has_refs=has_refs))
     ranked = planner.rank(ranked, offers)
+    if detail and quality == "final":
+        best_q = ranked
     recommended = ranked[0] if ranked else None
     chosen_key = seq.get("offer_key") or (recommended["offer"] if recommended else None)
     o = next((x for x in offers if x["key"] == chosen_key), None)
@@ -394,7 +455,7 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True) ->
                            "waiting_blocks": sorted({s["block_num"] for s in shots if not s["shootable"] and s["block_num"]}),
                            "reserves": reserves}
     if not o:
-        out.update({"plan": None, "badge": "aucune offre", "alternatives": []})
+        out.update({"plan": None, "badge": "aucune offre", "alternatives": [], "choices": [], "fr_fields": []})
         return out
     refs = ref_candidates(conn, seq, shootable, o["provider"])
     mode_refs = (o["modes"].get("references") or {}).get("max_refs", 0)
@@ -403,8 +464,8 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True) ->
                                  profile=seq.get("profile"), has_refs=bool(chosen_refs))
     taken = shot_taken(conn, [s["id"] for s in shootable])
     by_id = {s["id"]: s for s in shots}
-    if plan["mode"] == "references":
-        for t in plan["takes"]:
+    for t in plan["takes"]:
+        if t["mode"] == "references":
             t_shots = [by_id[w["shot_id"]] for w in t["shots"]]
             t["refs"] = pick_refs(ref_candidates(conn, seq, t_shots, o["provider"]), int(mode_refs or 0),
                                   seq["options"].get("refs"))
@@ -432,15 +493,31 @@ def sequence_view(conn: sqlite3.Connection, seq_id: int, detail: bool = True) ->
         for x in shots:
             x["action"] = shot_action(conn, x)
             x["traps"] = traps(x["action"])
+        deduped = planner.dedupe_by_model(ranked, keep=o["key"])
         out["alternatives"] = [{"offer": p["offer"], "label": p["offer_label"], "provider": p.get("provider"),
-                                "usable": p.get("usable"), "total_usd": p["total_usd"], "takes": len(p["takes"]),
+                                "usable": p.get("usable"), "total_usd": p["total_usd"],
+                                "total_label": planner.usd(p["total_usd"]), "takes": len(p["takes"]),
                                 "funding_label": p.get("funding_label"), "mode": p["mode"],
                                 "resolution": p.get("resolution"), "blocking": p["blocking"],
-                                "recommended": p["offer"] == out["recommended"],
+                                "ratio_label": p.get("ratio_label"),
+                                "recommended": p["offer"] == out["recommended"], "variants": p.get("variants", []),
                                 "impact": planner.impact(plan, p, shot_taken=taken)}
-                               for p in ranked if p["offer"] != o["key"]]
+                               for p in deduped if p["offer"] != o["key"]]
+        out["alternatives_all"] = [{"offer": p["offer"], "label": p["offer_label"], "provider": p.get("provider"),
+                                    "total_usd": p["total_usd"], "usable": p.get("usable"),
+                                    "funding_label": p.get("funding_label")} for p in ranked]
+        out["choices"] = (planner.choices(deduped, planner.dedupe_by_model(best_q, keep=o["key"]), offers, plan,
+                                          shot_taken=taken) if shootable else [])
+        for tip in planner.waste_tips(plan, ranked, offers):
+            out.setdefault("tips", []).append(tip)
+            for t in plan["takes"]:
+                if t["n"] == tip["take"]:
+                    t["alerts"].append({"kind": "cheaper_elsewhere", "level": "info", "text": tip["text"]})
+        out["fr_fields"] = _fr_list(conn, plan)
+        has_start = bool(seq["options"].get("start_image"))
         out["options"] = {"modes": [{"key": m, "label": cat.MODE_LABEL.get(m, m),
-                                     "durations": (o["modes"][m] or {}).get("durations")} for m in o["modes"]],
+                                     "durations": (o["modes"][m] or {}).get("durations")} for m in o["modes"]
+                                    if m != "image_start" or has_start],
                           "resolutions": [{"key": r, "price_per_s": o["prices"][r]} for r in o["resolutions"]]}
         out["option_impacts"] = _option_impacts(conn, seq, shootable, o, plan, quality, reserves, bool(chosen_refs), taken)
     return out
@@ -450,7 +527,7 @@ def _option_impacts(conn, seq, shootable, o, plan, quality, reserves, has_refs, 
     """Pour chaque autre mode et chaque autre résolution : ce que le changement donnerait (D35)."""
     out: dict[str, dict] = {"mode": {}, "resolution": {}}
     for m in o["modes"]:
-        if m == plan["mode"]:
+        if m == plan["mode"] or (m == "image_start" and not seq["options"].get("start_image")):
             continue
         alt = planner.plan_sequence(shootable, o, quality=quality, options={**seq["options"], "mode": m},
                                     reserves=reserves, profile=seq.get("profile"), has_refs=has_refs)
@@ -482,7 +559,8 @@ def ensure_sequences(conn: sqlite3.Connection, slug: str) -> None:
 def clip_sequences(conn: sqlite3.Connection, slug: str) -> dict:
     ensure_sequences(conn, slug)
     seqs = [r["id"] for r in conn.execute("SELECT id FROM sequences WHERE clip_slug=? ORDER BY num", (slug,))]
-    views = [sequence_view(conn, sid, detail=False) for sid in seqs]
+    offers, reserves = cat.offers(), cat.reserves(conn)     # une seule fois pour toutes les séquences
+    views = [sequence_view(conn, sid, detail=False, offers=offers, reserves=reserves) for sid in seqs]
     loose = db.rows(conn.execute("SELECT id, num, t_start, t_end, description FROM shots WHERE clip_slug=? "
                                  "AND deleted_at IS NULL AND sequence_id IS NULL ORDER BY t_start", (slug,)).fetchall())
     return {"sequences": [{"id": v["sequence"]["id"], "num": v["sequence"]["num"], "name": v["sequence"]["name"],
@@ -494,7 +572,7 @@ def clip_sequences(conn: sqlite3.Connection, slug: str) -> dict:
                                       "description": s["description"], "shootable": s["shootable"],
                                       "block_num": s["block_num"], "jeu": s["jeu"], "axe": s["axe"], "state_label": s["state_label"]}
                                      for s in v["shots"]]} for v in views],
-            "loose_shots": loose, "reserves": cat.reserves(conn), "quality": _quality(conn, slug)}
+            "loose_shots": loose, "reserves": reserves, "quality": _quality(conn, slug)}
 
 
 # --- écritures de Michael -----------------------------------------------------------
@@ -588,3 +666,214 @@ def set_quality(conn: sqlite3.Connection, slug: str, quality: str) -> None:
 
 def idem_key(*parts: Any) -> str:
     return hashlib.sha1(json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+# --- proposition de découpage en séquences (déterministe, n'applique rien) -------------------------
+
+GAP_BREAK_S = 4.0       # un trou plus long entre deux plans coupe la séquence
+INSERT_MAX_S = 3.0      # un insert (1 à 2 plans, 3 s au plus) pris entre deux plans du même décor y reste rattaché
+
+
+def _locked_sequence_ids(conn: sqlite3.Connection, slug: str) -> set[int]:
+    """Séquences qui ont déjà des prises (quel que soit leur état) : elles ne bougent jamais."""
+    return {r[0] for r in conn.execute("SELECT DISTINCT sequence_id FROM takes WHERE clip_slug=? "
+                                       "AND sequence_id IS NOT NULL", (slug,))}
+
+
+def _seq_name(decor: str | None, nums: list[int], used: dict[str, int]) -> str:
+    base = decor or "Sans décor"
+    span = f"plan {nums[0]}" if len(nums) == 1 else f"plans {nums[0]} à {nums[-1]}"
+    used[base] = used.get(base, 0) + 1
+    return f"{base} ({span})"
+
+
+def propose_sequences(conn: sqlite3.Connection, slug: str) -> list[dict]:
+    """Découpage proposé du clip en séquences, d'après le décor des plans et la continuité du temps.
+
+    Déterministe, sans modèle, n'écrit rien. Un plan a pour lieu le décor qui lui est lié (Références) ; s'il en a
+    plusieurs, celui du plan d'avant s'il en fait partie, sinon le plus utilisé du clip ; sans décor lié, il reste
+    dans le lieu du plan d'avant. Un trou de plus de 4 s dans le temps coupe. Un insert court (1 à 2 plans, 3 s au
+    plus) entre deux plans du même décor reste dans la séquence. Les séquences qui ont déjà des prises sont
+    reprises telles quelles (`kind: keep`) et coupent aussi la suite.
+
+    Sortie : liste dans l'ordre du temps. Chaque élément : kind (new | same | keep), name, decor, shot_ids,
+    shot_nums, t_start, t_end, reason, sequence_id (same et keep), from_sequences.
+    """
+    shots = db.rows(conn.execute("SELECT id, num, t_start, t_end, sequence_id FROM shots WHERE clip_slug=? "
+                                 "AND deleted_at IS NULL ORDER BY t_start", (slug,)).fetchall())
+    if not shots:
+        return []
+    locked = _locked_sequence_ids(conn, slug)
+    seq_names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM sequences WHERE clip_slug=?", (slug,))}
+    decors: dict[int, list[str]] = {}
+    names: dict[str, str] = {}
+    freq: dict[str, int] = {}
+    for r in conn.execute("SELECT se.shot_id, e.slug, e.name FROM shot_elements se JOIN elements e ON e.id=se.element_id "
+                          "JOIN shots s ON s.id=se.shot_id WHERE s.clip_slug=? AND s.deleted_at IS NULL "
+                          "AND e.kind='decor' ORDER BY e.name", (slug,)):
+        decors.setdefault(r["shot_id"], []).append(r["slug"])
+        names[r["slug"]] = r["name"]
+        freq[r["slug"]] = freq.get(r["slug"], 0) + 1
+    # lieu de chaque plan
+    place: dict[int, str | None] = {}
+    prev: str | None = None
+    for s in shots:
+        cands = decors.get(s["id"]) or []
+        if cands:
+            prev = prev if prev in cands else sorted(cands, key=lambda c: (-freq[c], c))[0]
+        place[s["id"]] = prev
+    nxt: str | None = None            # plans de tête sans décor : le lieu du premier plan qui en a un
+    for s in reversed(shots):
+        if place[s["id"]] is None and nxt is not None:
+            place[s["id"]] = nxt
+        elif place[s["id"]] is not None:
+            nxt = place[s["id"]]
+    # tronçons
+    runs: list[dict] = []
+    for s in shots:
+        last = runs[-1] if runs else None
+        if s["sequence_id"] in locked:
+            if last and last["locked"] == s["sequence_id"]:
+                last["shots"].append(s)
+            else:
+                runs.append({"locked": s["sequence_id"], "shots": [s], "decor": None})
+            continue
+        if (last and not last["locked"] and last["decor"] == place[s["id"]]
+                and float(s["t_start"]) - float(last["shots"][-1]["t_end"]) <= GAP_BREAK_S):
+            last["shots"].append(s)
+        else:
+            runs.append({"locked": None, "shots": [s], "decor": place[s["id"]]})
+    # inserts courts entre deux tronçons du même décor
+    changed = True
+    while changed:
+        changed = False
+        for i in range(1, len(runs) - 1):
+            a, m, b = runs[i - 1], runs[i], runs[i + 1]
+            dur = sum(float(x["t_end"]) - float(x["t_start"]) for x in m["shots"])
+            if (not a["locked"] and not m["locked"] and not b["locked"] and a["decor"] and a["decor"] == b["decor"]
+                    and m["decor"] != a["decor"] and len(m["shots"]) <= 2 and dur <= INSERT_MAX_S):
+                a["shots"] = a["shots"] + m["shots"] + b["shots"]
+                a["inserts"] = a.get("inserts", 0) + len(m["shots"]) + b.get("inserts", 0)
+                del runs[i:i + 2]
+                changed = True
+                break
+    # sortie
+    existing: dict[frozenset, int] = {}
+    for sid in seq_names:
+        if sid in locked:
+            continue
+        ids = frozenset(r[0] for r in conn.execute("SELECT id FROM shots WHERE sequence_id=? AND deleted_at IS NULL", (sid,)))
+        if ids:
+            existing[ids] = sid
+    used: dict[str, int] = {}
+    out = []
+    for r in runs:
+        ids = [x["id"] for x in r["shots"]]
+        nums = [x["num"] for x in r["shots"]]
+        base = {"shot_ids": ids, "shot_nums": nums, "t_start": r["shots"][0]["t_start"], "t_end": r["shots"][-1]["t_end"],
+                "from_sequences": sorted({x["sequence_id"] for x in r["shots"] if x["sequence_id"]})}
+        if r["locked"]:
+            out.append({**base, "kind": "keep", "sequence_id": r["locked"], "name": seq_names.get(r["locked"], ""),
+                        "decor": None, "reason": "Déjà tournée : cette séquence ne bouge pas."})
+            continue
+        decor = names.get(r["decor"]) if r["decor"] else None
+        why = (f"Même décor ({decor}), plans qui se suivent." if decor
+               else "Aucun décor lié à ces plans : à relier dans Références pour mieux découper.")
+        if r.get("inserts"):
+            why += f" {r['inserts']} insert(s) court(s) d'un autre lieu restent dans la séquence."
+        same = existing.get(frozenset(ids))
+        if same:
+            out.append({**base, "kind": "same", "sequence_id": same, "name": seq_names[same], "decor": decor,
+                        "reason": "Déjà telle quelle. " + why})
+        else:
+            out.append({**base, "kind": "new", "sequence_id": None, "name": _seq_name(decor, nums, used),
+                        "decor": decor, "reason": why})
+    return out
+
+
+def apply_sequence_proposal(conn: sqlite3.Connection, slug: str, proposal: list[dict] | dict) -> dict:
+    """Applique une proposition de `propose_sequences` (ou une version retouchée par Michael).
+
+    Les séquences avec des prises ne bougent jamais : un plan qui en fait partie fait refuser la proposition.
+    Une séquence existante dont tous les plans restent ensemble est reprise (fiche, offre, tenues gardées) ;
+    une séquence vidée disparaît, sa fiche reste dans le journal. Renvoie le détail de ce qui a changé."""
+    items = proposal.get("sequences", []) if isinstance(proposal, dict) else list(proposal or [])
+    items = [i for i in items if i.get("kind", "new") in ("new", "same")]
+    locked = _locked_sequence_ids(conn, slug)
+    live = {r["id"]: r for r in db.rows(conn.execute("SELECT id, sequence_id FROM shots WHERE clip_slug=? "
+                                                     "AND deleted_at IS NULL", (slug,)).fetchall())}
+    seen: set[int] = set()
+    for it in items:
+        if not it.get("shot_ids"):
+            raise TournageError("Une séquence proposée n'a aucun plan.")
+        for sid in it["shot_ids"]:
+            if sid not in live:
+                raise TournageError(f"Le plan {sid} n'est pas dans ce clip.")
+            if live[sid]["sequence_id"] in locked:
+                raise TournageError("Un plan appartient à une séquence déjà tournée : elle ne bouge pas. "
+                                    "Recharge la proposition.")
+            if sid in seen:
+                raise TournageError("Un plan est proposé dans deux séquences.")
+            seen.add(sid)
+    old_ids = [r[0] for r in conn.execute("SELECT id FROM sequences WHERE clip_slug=?", (slug,)).fetchall()
+               if r[0] not in locked]
+    old_shots = {sid: {s for s, r in live.items() if r["sequence_id"] == sid} for sid in old_ids}
+    result: dict[str, Any] = {"created": [], "reused": [], "removed": [], "kept": sorted(locked)}
+    claimed: set[int] = set()
+    with db.tx(conn):
+        target: list[tuple[dict, int]] = []
+        for it in items:
+            ids = set(it["shot_ids"])
+            fits = [sid for sid in old_ids if sid not in claimed and old_shots[sid] and old_shots[sid] <= ids]
+            if fits:
+                best = max(fits, key=lambda sid: (len(old_shots[sid]), -sid))
+                claimed.add(best)
+                if it.get("kind") != "same" and it.get("name"):
+                    db.update(conn, "sequences", best, {"name": it["name"], "updated_at": db.now()}, reason="découpage proposé")
+                target.append((it, best))
+                result["reused"].append(best)
+            else:
+                num = conn.execute("SELECT COALESCE(MAX(num),0)+1 FROM sequences WHERE clip_slug=?", (slug,)).fetchone()[0]
+                cur = conn.execute("INSERT INTO sequences (clip_slug, num, name, created_at, updated_at) VALUES (?,?,?,?,?)",
+                                   (slug, num, (it.get("name") or "Séquence").strip(), db.now(), db.now()))
+                target.append((it, cur.lastrowid))
+                result["created"].append(cur.lastrowid)
+        for it, seq_id in target:
+            for sid in it["shot_ids"]:
+                if live[sid]["sequence_id"] != seq_id:
+                    _move(conn, sid, seq_id, slug)
+        # séquences laissées vides : retirées, fiche gardée au journal
+        for sid in old_ids:
+            if sid in claimed or sid in result["created"]:
+                continue
+            n = conn.execute("SELECT COUNT(*) FROM shots WHERE sequence_id=? AND deleted_at IS NULL", (sid,)).fetchone()[0]
+            if n:
+                continue
+            r = conn.execute("SELECT name, fiche FROM sequences WHERE id=?", (sid,)).fetchone()
+            if r and conn.execute("SELECT 1 FROM takes WHERE sequence_id=? LIMIT 1", (sid,)).fetchone() is None:
+                if r["fiche"]:
+                    db.log_event(conn, slug, "sequence", f"Fiche de la séquence « {r['name']} » retirée avec elle : {r['fiche']}")
+                conn.execute("DELETE FROM sequences WHERE id=?", (sid,))
+                result["removed"].append(sid)
+        _renumber(conn, slug, locked)
+    return result
+
+
+def _renumber(conn: sqlite3.Connection, slug: str, locked: set[int]) -> None:
+    """Numérote les séquences libres dans l'ordre du temps, sans toucher au numéro des séquences déjà tournées."""
+    taken = {r["num"] for r in conn.execute("SELECT num FROM sequences WHERE clip_slug=? AND id IN (%s)" % (
+        ",".join(str(int(i)) for i in locked) or "0"), (slug,))}
+    free = [r["id"] for r in conn.execute(
+        "SELECT q.id FROM sequences q WHERE q.clip_slug=? AND q.id NOT IN (%s) "
+        "ORDER BY COALESCE((SELECT MIN(t_start) FROM shots WHERE sequence_id=q.id AND deleted_at IS NULL), 1e9), q.id" % (
+            ",".join(str(int(i)) for i in locked) or "0"), (slug,))]
+    nums, n = [], 0
+    while len(nums) < len(free):
+        n += 1
+        if n not in taken:
+            nums.append(n)
+    # deux temps : la contrainte d'unicité (clip, numéro) interdit les échanges directs
+    for sid in free:
+        conn.execute("UPDATE sequences SET num=-id WHERE id=?", (sid,))
+    for sid, num in zip(free, nums):
+        conn.execute("UPDATE sequences SET num=? WHERE id=?", (num, sid))

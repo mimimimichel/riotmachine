@@ -142,7 +142,8 @@ def reserves(conn: sqlite3.Connection) -> dict[str, dict]:
     out = {}
     for prov, st in credits.status(conn).items():
         takes = conn.execute("SELECT COALESCE(SUM(COALESCE(cost_usd, est_usd)),0) FROM takes WHERE funding=? "
-                             "AND status IN ('queued','running','done')", (f"reserve:{prov}",)).fetchone()[0]
+                             "AND status IN ('queued','submitting','running','done','check')",
+                             (f"reserve:{prov}",)).fetchone()[0]
         off = conn.execute("SELECT value FROM settings_kv WHERE key=?", (f"reserve_offset:{prov}",)).fetchone()
         offset = float(off[0]) if off else 0.0
         remaining = round(st["usd"] - st["spent"] - float(takes) - offset, 2)
