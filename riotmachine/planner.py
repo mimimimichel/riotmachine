@@ -377,36 +377,59 @@ def _px(res: str) -> int:
         return 0
 
 
+def _same(a: dict, b: dict) -> bool:
+    """Deux plans identiques pour Michael : même offre, ou même modèle au même prix, à la même résolution."""
+    if a.get("resolution") != b.get("resolution"):
+        return False
+    return a["offer"] == b["offer"] or (a["offer_label"] == b["offer_label"]
+                                        and round(a["total_usd"], 2) == round(b["total_usd"], 2))
+
+
+def _join_labels(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " et " + names[-1]
+
+
 def choices(ranked: list[dict], best_quality: list[dict], offers: list[dict], current: dict | None,
             *, shot_taken: dict[int, str] | None = None) -> list[dict]:
-    """Trois choix au plus : Économique, Équilibré, Meilleure qualité, prêts pour l'écran.
+    """Trois choix au plus : Économique, Équilibré, Meilleure qualité, prêts pour l'écran (G3).
 
-    `ranked` : plans de la qualité du clip, le recommandé en tête (Équilibré).
+    `ranked` : plans de la qualité du clip, le recommandé en tête.
     `best_quality` : les mêmes offres chiffrées à la résolution la plus haute (Meilleure qualité).
-    Deux choix identiques (même offre, même résolution) se fondent en un seul qui porte les deux noms.
+    Trois offres différentes donnent trois choix distincts : quand le recommandé est aussi le moins cher (ou le
+    meilleur), l'Équilibré est la meilleure autre offre. Deux choix identiques (même modèle, même coût) se fondent en
+    un seul dont le `label` porte les deux noms. Le choix recommandé porte `recommended: True`.
     """
     by = {o["key"]: o for o in offers}
-    rows: list[tuple[str, dict]] = []
     ok = [p for p in ranked if _viable(p, by)]
+    okq = [p for p in best_quality if _viable(p, by)]
+    eco = qual = rec = None
     if ok:
+        rec = ok[0]
         eco = min(ok, key=lambda p: (cash_usd(p), p["total_usd"],
                                      cat.profile_note(by[p["offer"]], p["profile"]) != "ok", p["offer"]))
-        rows.append(("eco", eco))
-        rows.append(("equilibre", ok[0]))
-    okq = [p for p in best_quality if _viable(p, by)]
     if okq:
         def qkey(p: dict) -> tuple:
             o = by[p["offer"]]
             return (cat.profile_note(o, p["profile"]) != "ok", not o.get("verified_at"), -_px(p["resolution"]),
                     -p["price_per_s"], cash_usd(p), p["offer"])
-        rows.append(("qualite", min(okq, key=qkey)))
+        qual = min(okq, key=qkey)
+    mid = rec
+    if rec is not None and any(x is not None and _same(rec, x) for x in (eco, qual)):
+        mid = next((p for p in ok if not any(x is not None and _same(p, x) for x in (eco, qual))), rec)
+    rows: list[tuple[str, dict]] = [(k, p) for k, p in (("eco", eco), ("equilibre", mid), ("qualite", qual))
+                                    if p is not None]
     out: list[dict] = []
     for key, p in rows:
-        twin = next((c for c in out if c["offer"] == p["offer"] and c["resolution"] == p["resolution"]), None)
+        twin = next((c for c in out if _same(c["_plan"], p)), None)
         if twin:
             twin["also_labels"].append(CHOICE_LABELS[key])
+            twin["label"] = _join_labels([CHOICE_LABELS[k] for k in twin["keys"]] + [CHOICE_LABELS[key]])
+            twin["keys"].append(key)
+            if key == "qualite":
+                twin["apply"]["resolution"] = p["resolution"]
             continue
-        out.append({"key": key, "label": CHOICE_LABELS[key], "also_labels": [], "offer": p["offer"],
+        out.append({"key": key, "keys": [key], "label": CHOICE_LABELS[key], "also_labels": [], "_plan": p,
+                    "recommended": False, "offer": p["offer"],
                     "offer_label": p["offer_label"], "provider": p.get("provider"), "mode": p["mode"],
                     "resolution": p["resolution"], "total_usd": p["total_usd"], "total_label": usd(p["total_usd"]),
                     "cash_usd": cash_usd(p), "cash_label": usd(cash_usd(p)),
@@ -420,4 +443,9 @@ def choices(ranked: list[dict], best_quality: list[dict], offers: list[dict], cu
                     "variants": p.get("variants", []),
                     "summary": f"{p['offer_label']} · {len(p['takes'])} prise{'s' if len(p['takes']) > 1 else ''} · "
                                f"{usd(p['total_usd'])} · {p.get('funding_label')}"})
+    for c in out:
+        plan = c.pop("_plan")
+        c["recommended"] = bool(rec is not None and _same(plan, rec))
+    if out and not any(c["recommended"] for c in out):
+        out[0]["recommended"] = True
     return out
