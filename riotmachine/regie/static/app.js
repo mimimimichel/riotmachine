@@ -7,7 +7,7 @@
 /* ---------- vocabulaire ---------- */
 
 const STEPS = [
-  { key: "image", label: "Visuel draft", kinds: ["image"], gate: "images" },
+  { key: "image", label: "Aperçu image", kinds: ["image"], gate: "images" },
   { key: "hd", label: "Visuel HD", kinds: ["image_hd"], gate: "hd" },
   { key: "plan", label: "Plan vidéo", kinds: [], gate: "videoplan" },
   { key: "draft", label: "Vidéo draft", kinds: ["draft"], gate: "drafts" },
@@ -45,7 +45,7 @@ const GATE_STEP = { images: "image", hd: "hd", videoplan: "plan", drafts: "draft
 const KIND_STEP = { image: "image", image_hd: "hd", draft: "draft", final: "final", lipsync: "lipsync" };
 const STAGE_LABEL = {
   script: ["Préparation", "wait"],
-  decoupage_review: ["Découpage en attente de validation", "review"],
+  decoupage_review: ["Découpage à valider", "review"],
   production: ["En production", "work"],
   done: ["Terminé", "done"],
 };
@@ -80,7 +80,7 @@ document.body.appendChild(song);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const media = (p) => (p ? "/media/" + p.split("/").map(encodeURIComponent).join("/") : "");
-const money = (n) => `${(n || 0).toFixed(2)} $`;
+const money = (n) => `${(n || 0).toFixed(2).replace(".", ",")} $`;
 const isVideo = (p) => /\.(mp4|mov|webm)$/i.test(p || "");
 function tc(s, digits = 1) {
   if (s == null || isNaN(s)) return "–";
@@ -215,6 +215,15 @@ async function copyText(txt) {
   return ok;
 }
 
+const NO_REPLY = "La régie ne répond pas. Vérifie que le PC est allumé et la connexion active, puis réessaie.";
+
+/* le bouton touché se grise dès l'appel et jusqu'à la réponse : un double toucher ne lance rien deux fois */
+let lastBtn = null, lastBtnAt = 0;
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) { lastBtn = b; lastBtnAt = Date.now(); }
+}, true);
+
 async function api(path, opts = {}) {
   const init = { ...opts };
   if (opts.json !== undefined) {
@@ -223,10 +232,18 @@ async function api(path, opts = {}) {
     init.body = JSON.stringify(opts.json);
     delete init.json;
   }
-  const r = await fetch(path, init);
-  const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Erreur ${r.status}`);
-  return body;
+  const writes = (init.method || "GET").toUpperCase() !== "GET";
+  const btn = writes && lastBtn && lastBtn.isConnected && !lastBtn.disabled && Date.now() - lastBtnAt < 900 ? lastBtn : null;
+  if (btn) { btn.disabled = true; btn.classList.add("busy"); }
+  try {
+    let r;
+    try { r = await fetch(path, init); } catch (e) { throw new Error(NO_REPLY); }
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Erreur ${r.status}`);
+    return body;
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.classList.remove("busy"); }
+  }
 }
 
 function upload(path, formData, onProgress) {
@@ -357,8 +374,10 @@ function bindDrops(root, onFiles) {
 
 /* ---------- navigation ---------- */
 
+const NAV_OF = { studio: "clips", depenses: "decisions", conso: "budget", crew: "reglages", fournisseurs: "reglages" };
 function setNav(name) {
-  document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
+  const k = NAV_OF[name] || name;
+  document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === k));
 }
 
 function stopTimer() { clearInterval(state.timer); state.timer = null; }
@@ -389,15 +408,23 @@ async function router() {
       return;
     }
     lastRoute = hash;
+    state.page = page || "";
     state.clipShown = null;
     closeDrawerUi();
     if (page === "personnages" && arg) { setNav("personnages"); await showCharacter(arg); if (tab === "trier") focusToSort(); }
     else if (page === "personnages") { setNav("personnages"); await showCharacters(); }
     else if (page === "nouveau") { setNav("studio"); await showNewClip(); }
     else if (page === "fournisseurs") { setNav("fournisseurs"); await showProviders(); }
-    else if (page === "depenses") { setNav("depenses"); await showSpend(arg); }
+    else if (page === "depenses" || page === "decisions") {   // « Dépenses » et « À faire » sont rangés dans Décisions
+      if (page === "depenses") history.replaceState(null, "", "#/decisions" + (arg ? "/" + encodeURIComponent(arg) : ""));
+      state.page = "decisions"; setNav("decisions"); await showDecisions(arg);
+    }
     else if (page === "crew") { setNav("crew"); await showCrew(arg); }
-    else if (page === "conso") { setNav("conso"); await showConso(); }
+    else if (page === "conso" || page === "budget") {   // « Conso » est rangé dans Budget
+      if (page === "conso") history.replaceState(null, "", "#/budget");
+      state.page = "budget"; setNav("budget"); await showBudget();
+    }
+    else if (page === "reglages") { setNav("reglages"); await showReglages(); }
     else { setNav("studio"); await showStudio(); }
     updateBackBtn();
     afterRoute();
@@ -411,18 +438,16 @@ async function refreshSys() {
   try {
     const d = await api("/api/overview");
     state.overview = d;
-    const live = d.providers.filter((p) => p.usable);
-    const navSpend = document.getElementById("nav-spend-n");
-    if (navSpend) navSpend.textContent = d.spend && d.spend.pending ? ` ${d.spend.pending}` : "";
-    const navConso = document.getElementById("nav-conso-n");
-    if (navConso) navConso.textContent = d.agents_pending ? ` ${d.agents_pending}` : "";
+    const dec = document.getElementById("nav-dec-n");
+    const n = decisionNotions(d).total;
+    if (dec) { dec.textContent = n ? String(n) : ""; dec.title = n ? `${n} chose${n > 1 ? "s" : ""} attend${n > 1 ? "ent" : ""} ta décision` : ""; }
     updateTodoBtn(d.todo || []);
-    document.getElementById("sysstat").innerHTML = `
-      <span title="Générations en cours chez les fournisseurs">${led(d.jobs_running ? "work" : "wait")}${d.jobs_running} génération${d.jobs_running > 1 ? "s" : ""}</span>
-      <span title="Agents Claude au travail">${led(d.agents_running.length ? "work" : "wait")}<span class="long">Agents :</span> ${d.agents_running.length ? "au travail" : "en veille"}</span>
-      <a href="#/conso" title="Consommation de Claude aujourd'hui">Claude ${money(d.claude_today_usd || 0)}</a>
-      <a href="#/fournisseurs" title="Fournisseurs branchés (les autres ne génèrent rien)">${led(live.length ? "done" : "failed")}${live.length ? live.map((p) => esc(p.label.replace(/ \(.*\)$/, ""))).join(", ") : "Aucun fournisseur branché"}</a>
-      ${d.spend && d.spend.pending ? `<a class="spend-badge" href="#/depenses" title="Générations qui attendent ton accord">💳 ${d.spend.pending} à valider · ${money(d.spend.usd)}</a>` : ""}`;
+    const gear = document.getElementById("gear-led");
+    if (gear) {
+      const busy = d.jobs_running || d.agents_running.length;
+      gear.className = "gear-led " + (busy ? "work" : "wait");
+      gear.parentElement.title = busy ? "Réglages : la machine travaille" : "Réglages : la machine est au repos";
+    }
     return d;
   } catch (e) { return null; }
 }
@@ -526,7 +551,7 @@ function waitingText(shot) {
   return {
     spend: "En attente de validation : la dépense de ce visuel est dans l'onglet Dépenses.",
     decors_scan: "Attend le repérage des décors, objets et figurants.",
-    decors: "Attend une image de référence gardée pour ses décors (onglet Références).",
+    decors: "Attend une image de référence gardée pour ses décors (onglet Décors et objets).",
   }[shot.waiting] || "";
 }
 
@@ -582,50 +607,88 @@ function aspectClass(clip) { return clip.aspect_ratio === "9:16" ? "v916" : clip
 
 async function showStudio() {
   const d = await refreshSys() || await api("/api/overview");
-  const pending = d.clips.reduce((n, c) => n + c.to_review, 0);
-  const cards = d.clips.map((c) => {
-    const total = c.shots || 1;
-    const counts = {};
-    Object.entries(c.status_counts).forEach(([s, n]) => { const k = shotState({ status: s }); counts[k] = (counts[k] || 0) + n; });
-    const bar = ["done", "review", "work", "change", "failed"].map((k) => counts[k]
-      ? `<i class="c-${k}" style="width:${(100 * counts[k]) / total}%"></i>` : "").join("");
-    const [stLabel, stCls] = STAGE_LABEL[c.stage] || [c.stage, "wait"];
-    return `<a class="clipcard" href="#/clip/${encodeURIComponent(c.slug)}">
-      <div class="poster" style="${c.poster ? `background-image:url('${media(c.poster)}')` : ""}">
-        ${c.poster ? "" : `<span>${esc(c.aspect_ratio)}</span>`}
-        ${c.to_review ? `<span class="badge">${pill(`${c.to_review} à valider`, "review")}</span>` : ""}
-      </div>
-      <div class="body">
-        <div class="row"><span class="title">${esc(c.title)}</span><span class="spacer"></span>${pill(stLabel, stCls)}</div>
-        ${c.pitch ? `<p class="pitch">${esc(c.pitch)}</p>` : ""}
-        ${c.shots && c.stage !== "script" && c.stage !== "decoupage_review" ? `<div class="pipebar">${bar}</div>` : ""}
-        <div class="row hint"><span>${c.shots} plan${c.shots > 1 ? "s" : ""}</span><span class="spacer"></span>
-          <span class="mono">${money(c.cost_usd)}${c.budget_usd ? ` / ${c.budget_usd.toFixed(0)} $` : ""}</span></div>
-      </div></a>`;
-  }).join("");
-  const todo = (d.todo || []).length ? `<section class="panel todo"><h2>À faire maintenant</h2>
-      <ul>${d.todo.map((x) => `<li><a href="${x.href}" data-todo="${esc(x.href)}">${led("review")}${esc(x.label)}</a></li>`).join("")}</ul></section>` : "";
+  const active = d.clips.filter((c) => c.stage !== "done");
+  const finished = d.clips.filter((c) => c.stage === "done");
+  const cards = active.map((c) => clipBigCard(c)).join("");
+  const small = finished.map((c) => `<a class="clipline" href="#/clip/${encodeURIComponent(c.slug)}">
+      <span class="title">${esc(c.title)}</span><span class="spacer"></span>${pill("Terminé", "done")}
+      <span class="mono hint">${money(c.cost_usd)}</span></a>`).join("");
   $view.innerHTML = `
-    ${todo}
-    <div class="pagehead"><h1>Studio</h1>
-      <span class="sub">${pending ? `<span class="pill review">${led("review")}${pending} en attente de validation</span>` : "Rien en attente de validation"}</span>
-      <span class="spacer"></span><a class="btn go" href="#/nouveau">＋ Nouveau clip</a></div>
-    <div class="clips">${cards}
-      <a class="newcard" href="#/nouveau"><span class="plus">＋</span><b>Nouveau clip</b><span class="hint">Morceau, dossier de réalisation, paroles</span></a>
-    </div>
-    <div class="legend" style="margin-top:22px">
-      <span>${led("review")}en attente de validation</span><span>${led("work")}la machine travaille</span>
-      <span>${led("done")}validé</span><span>${led("change")}modif demandée</span><span>${led("failed")}échec</span></div>`;
-  // R-F4 : une ligne « À faire » mène à l'endroit exact ; la régie mémorise d'où l'on vient pour y revenir
-  $view.querySelectorAll("[data-todo]").forEach((a) => a.addEventListener("click", () => {
-    state.back = { hash: "#/", text: "← Retour à la liste À faire", todo: a.dataset.todo };
-  }));
-  if (state.todoReturn) {
-    const href = state.todoReturn; state.todoReturn = null;
-    spotlight([...$view.querySelectorAll("[data-todo]")].find((a) => a.dataset.todo === href)?.closest("li")
-      || $view.querySelector(".panel.todo"));
-  }
+    <div class="pagehead"><h1>Mes clips</h1><span class="spacer"></span>
+      <a class="btn go" href="#/nouveau">＋ Nouveau clip</a></div>
+    ${decisionsBanner(d)}
+    <div class="clipsbig">${cards || `<div class="panel"><h2>Aucun clip en cours</h2>
+      <p class="hint" style="margin-top:8px">Un clip commence par un morceau, un dossier de réalisation et des paroles.</p>
+      <div class="row" style="margin-top:12px"><a class="btn go big" href="#/nouveau">Créer un clip</a></div></div>`}</div>
+    ${finished.length ? `<details class="fold donefold"><summary>Clips terminés (${finished.length})</summary><div class="clipslines">${small}</div></details>` : ""}`;
   every(20000, () => { if (!isBusy()) showStudio(); });
+}
+
+/* un chiffre par notion, nommé : de l'argent à engager, des aperçus gratuits, des choix créatifs */
+const moneyShort = (n) => ((n || 0) === 0 ? "0 $" : money(n));
+const plural = (n, one, many) => `${n} ${n > 1 ? many || one + "s" : one}`;
+
+function decisionNotions(d) {
+  const sp = d.spend || {};
+  const cr = (d.decisions || {}).creative_n || 0;
+  return { usd: sp.to_commit_usd || 0, paid: sp.paid_n || 0, free: sp.free_n || 0, creative: cr, total: (sp.pending || 0) + cr };
+}
+
+function decisionsBanner(d) {
+  const n = decisionNotions(d);
+  if (!n.total) return `<a class="decbanner calm" href="#/decisions"><span>Rien n'attend ta décision.</span></a>`;
+  const bits = [`<b>${moneyShort(n.usd)}</b> à engager`];
+  if (n.free) bits.push(`<b>${plural(n.free, "aperçu gratuit")}</b> en attente`);
+  if (n.creative) bits.push(`<b>${plural(n.creative, "choix créatif", "choix créatifs")}</b> à valider`);
+  return `<a class="decbanner" href="#/decisions"><span class="decn">${n.total}</span>
+    <span>${bits.join(" · ")}</span><span class="spacer"></span><span class="go-link">Voir les décisions →</span></a>`;
+}
+
+function stepLabelOf(key) { return (STEP_FRISE.find((s) => s[0] === key) || [key, key])[1]; }
+const STEP_FRISE = [["brief", "Brief"], ["analyse", "Analyse"], ["decoupage", "Découpage"],
+  ["tournage", "Tournage"], ["derushage", "Dérushage"], ["montage", "Montage"]];
+
+/* l'étape où en est le clip, dite avec les vrais chiffres (blocs validés, séquences, prises) */
+function clipStatus(c) {
+  const p = c.progress;
+  if (p && (c.stage === "script" || c.stage === "decoupage_review")) {
+    if (p.blocks_total && p.blocks_validated >= p.blocks_total) return ["Découpage validé", "done"];
+    if (p.blocks_total && p.blocks_validated) return [`Découpage : ${plural(p.blocks_validated, "bloc")} validé${p.blocks_validated > 1 ? "s" : ""} sur ${p.blocks_total}`, "work"];
+    if (c.stage === "decoupage_review") return ["Découpage à valider", "review"];
+  }
+  if (p && c.stage === "production" && p.next) return [stepLabelOf(p.next.step) + (p.next.wait ? " en cours" : ""), p.next.wait ? "work" : "review"];
+  return STAGE_LABEL[c.stage] || [c.stage, "wait"];
+}
+
+function frise(p) {
+  return `<ol class="frise" aria-label="Étapes du clip">${p.steps.map((s) => `<li class="${s.state}"${s.state === "current" ? ' aria-current="step"' : ""}>
+      <span class="dot">${s.state === "done" ? "✓" : ""}</span><span class="lab">${esc(s.label)}</span></li>`).join("")}</ol>`;
+}
+
+function nextBox(p) {
+  const n = p.next;
+  return `<div class="nextbox ${n.wait ? "wait" : ""}"><span class="k">Prochaine étape</span>
+      <b class="t">${esc(n.title)}</b><p class="hint">${esc(n.text)}</p>
+      ${n.extra ? `<p class="hint">${esc(n.extra)}</p>` : ""}
+      <a class="btn ${n.wait ? "" : "go"} big" href="${esc(n.href)}">${esc(n.button)}</a></div>`;
+}
+
+function clipBigCard(c) {
+  const [stLabel, stCls] = clipStatus(c);
+  const href = `#/clip/${encodeURIComponent(c.slug)}`;
+  return `<article class="clipbig">
+      <a class="poster" href="${href}" style="${c.poster ? `background-image:url('${media(c.poster)}')` : ""}" aria-label="Ouvrir ${esc(c.title)}">
+        ${c.poster ? "" : `<span>${esc(c.aspect_ratio)}</span>`}</a>
+      <div class="body">
+        <div class="row"><h2><a href="${href}">${esc(c.title)}</a></h2>${pill(stLabel, stCls)}</div>
+        ${frise(c.progress)}
+        ${nextBox(c.progress)}
+        <details class="fold"><summary>Détails du clip</summary>
+          ${c.pitch ? `<p class="pitch">${esc(c.pitch)}</p>` : ""}
+          <p class="hint">${plural(c.shots, "plan")} · ${esc(c.aspect_ratio)} · <span class="mono">${money(c.cost_usd)}${c.budget_usd ? ` sur ${money(c.budget_usd)}` : ""}</span></p>
+          <a class="btn small" href="${href}">Ouvrir le clip</a>
+        </details>
+      </div></article>`;
 }
 
 /* après un enregistrement qui redessine la page : rester au même endroit, le plan ou le bloc
@@ -734,26 +797,30 @@ function clipCounts(clip) {
 function renderClip() {
   const clip = state.clip;
   const c = clipCounts(clip);
-  const [stLabel, stCls] = STAGE_LABEL[clip.stage] || [clip.stage, "wait"];
   const base = `#/clip/${encodeURIComponent(clip.slug)}`;
+  const toValidate = (clip.blocks || []).filter((b) => !b.validated).length;
   const tabs = [
     ["tournage", "Tournage", ""],
-    ["decoupage", "Découpage", clip.stage === "decoupage_review" ? `<span class="count">à valider</span>` : ""],
-    ["decors", "Références", clip.decors_pending ? `<span class="count">${clip.decors_pending}</span>` : ""],
-    ["dossier", "Dossier", ""],
+    ["decoupage", "Découpage", toValidate && clip.stage === "decoupage_review" ? `<span class="count">${toValidate} à valider</span>` : ""],
+    ["decors", "Décors et objets", clip.decors_pending ? `<span class="count">${clip.decors_pending}</span>` : ""],
+    ["dossier", "Notes et morceau", ""],
     ["journal", "Journal", ""],
-    ["plans", "Ancien parcours (v1)", ""],
   ];
+  const [stLabel, stCls] = clipStatus(clip);
   const casting = clip.casting.map((x) => `${esc(x.name)} v${x.version}${x.look_slug ? " · " + esc(x.look_slug) : ""}`).join(", ");
   let html = `<div class="cliphead">
-      <div class="crumbs"><a href="#/">Studio</a> / ${esc(clip.title)}</div>
+      <div class="crumbs"><a href="#/">Mes clips</a> / ${esc(clip.title)}</div>
       <div class="row"><h1>${esc(clip.title)}</h1>${pill(stLabel, stCls)}</div>
       ${clip.pitch ? `<p class="pitch folded" data-unfold title="Toucher pour tout lire">${esc(clip.pitch)}</p>` : ""}
       <div class="meta"><span>${clip.shots.length} plans · ${clip.blocks.length} blocs</span>
         <span>${esc(clip.aspect_ratio)}</span>${casting ? `<span>${casting}</span>` : ""}
-        <span class="mono">${money(clip.cost_usd)}${clip.budget_usd ? ` / ${clip.budget_usd.toFixed(0)} $` : ""}</span></div>
+        <span class="mono">${money(clip.cost_usd)}${clip.budget_usd ? ` / ${clip.budget_usd.toFixed(0)} $` : ""}</span>
+        <a href="${base}/plans" class="tab-archive ${state.tab === "plans" ? "on" : ""}">Archive (ancien parcours)</a></div>
     </div>
-    <nav class="tabs">${tabs.map(([k, l, extra]) => `<a href="${base}/${k}" class="${state.tab === k ? "on" : ""}">${l}${extra}</a>`).join("")}</nav>`;
+    ${clip.progress ? `<section class="clipprog">${frise(clip.progress)}${nextBox(clip.progress)}</section>` : ""}
+    <nav class="tabs">${tabs.map(([k, l, extra]) => `<a href="${base}/${k}" class="${state.tab === k ? "on" : ""}">${l}${extra}</a>`).join("")}
+</nav>`;
+  if (state.tab === "plans") html += `<div class="agentbar">Archive : l'ancien parcours plan par plan. Le tournage actuel se fait dans l'onglet <a href="${base}/tournage">Tournage</a>.</div>`;
   if (clip.agent_running) {
     html += `<div class="agentbar">${led("work")}Un agent travaille sur ce clip en ce moment. La page se met à jour toute seule.</div>`;
   }
@@ -925,10 +992,18 @@ function focusRange(a, e) {
   if (!view) return;
 }
 
+/* un numéro de plan ne s'affiche que s'il tient dans sa case ; sinon la frise reste lisible, le bloc regroupe, le zoom détaille */
+function fitShotNums() {
+  document.querySelectorAll("#timeline .tl-shot").forEach((n) => { n.classList.toggle("nonum", n.offsetWidth < 15); });
+  document.querySelectorAll("#timeline .tl-block").forEach((n) => { n.classList.toggle("tiny", n.offsetWidth < 40); });
+}
+window.addEventListener("resize", debounce(() => fitShotNums(), 120));
+
 function bindTimeline() {
   const tl = document.getElementById("timeline");
   const view = document.getElementById("tlview");
   if (!tl || !view) return;
+  requestAnimationFrame(fitShotNums);
   tl.addEventListener("click", (e) => {
     if (e.target.closest("[data-openshot], [data-goblock]")) return;
     const r = tl.getBoundingClientRect();
@@ -1066,7 +1141,7 @@ function stageSummary(clip) {
       else if (i === idx) { if (st === "review") sums[k].r++; else if (st === "work") sums[k].w++; }
     });
   });
-  const labels = { image: "Visuel draft", hd: "Visuel HD", plan: "Plan vidéo", draft: "Vidéo draft", final: "Vidéo HD + lip-sync" };
+  const labels = { image: "Aperçu image", hd: "Visuel HD", plan: "Plan vidéo", draft: "Vidéo draft", final: "Vidéo HD + lip-sync" };
   const cards = keys.map((k) => `<button class="stage ${state.stepFilter === k ? "on" : ""}" data-stepfilter="${k}">
       <span class="name">${labels[k]}</span>
       <span class="nums"><span class="r" title="en attente de validation">● ${sums[k].r}</span><span class="w" title="en cours">● ${sums[k].w}</span><span class="d" title="validés">● ${sums[k].d}</span></span>
@@ -1275,7 +1350,7 @@ function renderDrawer() {
   const elBox = `<div class="shot-els panel">
       <div class="panel-head"><h3>Personnages, décors, objets et figurants du plan</h3>
         <a class="hint" href="#/clip/${encodeURIComponent(clip.slug)}/decors">toutes les références</a></div>
-      <p class="hint">Leur image sert de référence au visuel du plan. Pour en ajouter : touche ＋, ou tape @ dans le prompt détaillé. Tout se gère dans l'onglet Références.</p>
+      <p class="hint">Leur image sert de référence au visuel du plan. Pour en ajouter : touche ＋, ou tape @ dans le prompt détaillé. Tout se gère dans l'onglet Décors et objets.</p>
       <div class="eltiles2">
         ${shotChars.map((c) => charTile(c, `data-go="perso:${esc(c.slug)}" title="Ouvrir la fiche"`, `<button class="x" data-charunlink="${esc(c.slug)}" title="Retirer du plan" aria-label="Retirer du plan">✕</button>`)).join("")}
         ${(() => { let lk = shot.looks; try { lk = typeof lk === "string" ? JSON.parse(lk) : (lk || {}); } catch (e) { lk = {}; }
@@ -1345,7 +1420,7 @@ function renderDrawer() {
         await api(`/api/shots/${t.dataset.shotlipsync}/lipsync`, { json: { model_key: t.value || null } });
         toast("Lip-sync changé"); return reload();
       }
-    } catch (e) { toast(e.message, "err"); reload(); }
+    } catch (e) { toast(e.message, "err"); }   // pas de rechargement : ce que tu as saisi reste là
   };
 }
 
@@ -1396,7 +1471,7 @@ function pickedModelInfo(key, opts) {
 }
 
 function modelWhy(m) {
-  if (!m) return "Aucun modèle branché : page Fournisseurs.";
+  if (!m) return "Aucun modèle branché : page Services connectés.";
   return `${m.rank ? `<b>Conseillé n°${m.rank} : ${esc(m.why)}</b>` : `<b>${esc(m.why)}</b>`}
     ${m.forces ? ` Fort pour : ${esc(m.forces)}.` : ""}${m.limites ? ` Limites : ${esc(m.limites)}.` : ""}
     ${m.vitesse ? ` Durée : ${esc(m.vitesse)}.` : ""} ${m.refs ? `Lit ${m.refs} image${m.refs > 1 ? "s" : ""} de référence.` : ""}`;
@@ -1456,7 +1531,7 @@ function countPicker(shot) {
     <span class="hint">proposition${n > 1 ? "s" : ""} · ${cost}</span></span>`;
 }
 
-/* R-B7 : une étape déjà validée (visuel draft, visuel HD, plan vidéo) se corrige ; le plan repart de là */
+/* R-B7 : une étape déjà validée (aperçu image, visuel HD, plan vidéo) se corrige ; le plan repart de là */
 function redoBox(shot, step) {
   const meta = { image: ["ce visuel", "storyboardeur", "Ce qui ne va pas sur le visuel et ce que tu veux à la place (ex. : réveil posé de face, chiffres lisibles)", "image"],
                  hd: ["ce visuel HD", "passage en HD", "Ce que la HD doit garder ou corriger", "image_hd"],
@@ -1475,7 +1550,7 @@ function redoBox(shot, step) {
           <button class="btn ghost" data-openredo="${shot.id}:${step}">Annuler</button></div></div></div>`;
 }
 
-// R-F7 : le retour au storyboardeur reste possible à toute l'étape du visuel draft
+// R-F7 : le retour au storyboardeur reste possible à toute l'étape du aperçu image
 function askStoryboard(shot) {
   return `<div class="row"><button class="btn ghost" data-openchange="${shot.id}">Demander une modif au storyboardeur</button></div>
       ${feedbackBox(shot, "Ce qui ne va pas et ce que tu veux à la place (ex. : réveil sans texte, cadrage plus serré, lumière du matin)")}`;
@@ -1529,13 +1604,13 @@ function nowText(shot) {
     image_todo: shot.waiting === "decors" || shot.waiting === "decors_scan" ? ["wait", waitingText(shot)]
       : shot.image_prompt ? ["review", "À toi : relis le prompt du visuel et lance la génération."]
       : ["work", "Le storyboardeur écrit le prompt du visuel."],
-    image_gen: ["work", "Les propositions du visuel draft sont en génération."],
+    image_gen: ["work", "Les propositions du aperçu image sont en génération."],
     image_qc: ["review", "Le contrôleur regarde les propositions. Tu peux déjà en garder une."],
-    image_review: ["review", "À toi : garde une proposition du visuel draft, ou relance."],
+    image_review: ["review", "À toi : garde une proposition du aperçu image, ou relance."],
     hd_todo: shot.waiting === "spend" ? ["review", `À toi : lance le visuel HD (~${money(shot.spend_usd || 0)}).`]
       : ["work", "Le visuel HD part tout seul."],
     hd_gen: ["work", "Le visuel HD est en cours d'agrandissement."],
-    hd_qc: ["work", "Le contrôleur compare le visuel HD au visuel draft."],
+    hd_qc: ["work", "Le contrôleur compare le visuel HD au aperçu image."],
     hd_review: ["review", "À toi : valide le visuel HD. La partie visuelle sera finie."],
     prompt_todo: shot.actions?.run ? ["review", "À toi : le prompt et le modèle sont prêts, passe au lancement."]
       : ["work", "Le routeur choisit le modèle, le prompteur écrit le prompt de la vidéo draft."],
@@ -1633,20 +1708,20 @@ function renderVisuel(shot, ctx) {
     const start = startVisual(shot);
     const work = assetsOf(shot, ["image"]).filter((a) => a.status === "validated").slice(-1)[0];
     const body = `${start ? `<div class="viewer"><img src="${media(start.path)}" data-zoom="${media(start.path)}" alt=""></div>
-        <p class="hint">Image de départ de la vidéo : ${start.kind === "image_hd" ? `visuel HD v${start.version}` : `visuel draft v${start.version}`}.</p>` : ""}
-      ${start && work && start.kind === "image_hd" ? `<details class="fold"><summary>Comparer avec le visuel draft</summary><div>${compareWidget(media(work.path), media(start.path), "Visuel draft", "Visuel HD")}</div></details>` : ""}
+        <p class="hint">Image de départ de la vidéo : ${start.kind === "image_hd" ? `visuel HD v${start.version}` : `aperçu image v${start.version}`}.</p>` : ""}
+      ${start && work && start.kind === "image_hd" ? `<details class="fold"><summary>Comparer avec le aperçu image</summary><div>${compareWidget(media(work.path), media(start.path), "Aperçu image", "Visuel HD")}</div></details>` : ""}
       ${redoBox(shot, "image")}${hdOff(shot) ? "" : redoBox(shot, "hd")}`;
     const sum = `${start ? `<img src="${media(start.path)}" alt="">` : ""}${led("done")}<span>validé</span>`;
     return psection(shot, "visuel", "Visuel", sum, body);
   }
   const cs = cardState(shot, "image");
   const kept = assetsOf(shot, ["image"]).filter((a) => a.status === "validated").slice(-1)[0];
-  const image = pcard("image", cs, "Visuel draft",
+  const image = pcard("image", cs, "Aperçu image",
     cs === "done" ? (kept ? `v${kept.version} gardé` : "fait") : inProd(shot) ? "Le storyboardeur écrit le prompt, puis tu lances les propositions." : "Se prépare quand le bloc est validé au découpage.",
     cs === "cur" ? here + imageWork(shot) : cs === "done" && kept ? `<div class="viewer"><img src="${media(kept.path)}" data-zoom="${media(kept.path)}" alt=""></div>${redoBox(shot, "image")}` : "",
     shot.status === "failed" && cs === "cur" ? "failed" : "");
   const [cls, text] = nowText(shot);
-  const sum = `${led(cls)}<span>${cs === "cur" ? (cls === "review" ? "à toi" : "en cours") : "visuel draft fait"}</span>`;
+  const sum = `${led(cls)}<span>${cs === "cur" ? (cls === "review" ? "à toi" : "en cours") : "aperçu image fait"}</span>`;
   return psection(shot, "visuel", "Visuel", sum, image + hdCard(shot, here));
 }
 
@@ -1717,14 +1792,14 @@ function hdCard(shot, here) {
   const clip = state.clip;
   if (hdOff(shot)) {
     const fal = (clip.providers || []).find((p) => p.key === "fal");
-    return pcard("hd", "next", "Visuel HD", `Désactivé pour ce clip : le visuel draft sert d'image de départ de la vidéo.
-      ${fal && !fal.usable ? "L'agrandisseur passe par fal, qui n'est pas branché." : "Il s'active dans l'onglet Dossier."}`, "", "off");
+    return pcard("hd", "next", "Visuel HD", `Désactivé pour ce clip : le aperçu image sert d'image de départ de la vidéo.
+      ${fal && !fal.usable ? "L'agrandisseur passe par fal, qui n'est pas branché." : "Il s'active dans l'onglet Notes et morceau."}`, "", "off");
   }
   const cs = cardState(shot, "hd");
   const work = bestAsset(shot, ["image"]);
   const hd = bestAsset(shot, ["image_hd"]);
-  const cmp = work && hd ? compareWidget(media(work.path), media(hd.path), "Visuel draft", "Visuel HD") : "";
-  if (cs === "next") return pcard("hd", cs, "Visuel HD", "Une fois le visuel draft gardé, il est agrandi en HD sans être redessiné, puis tu le valides.");
+  const cmp = work && hd ? compareWidget(media(work.path), media(hd.path), "Aperçu image", "Visuel HD") : "";
+  if (cs === "next") return pcard("hd", cs, "Visuel HD", "Une fois le aperçu image gardé, il est agrandi en HD sans être redessiné, puis tu le valides.");
   if (cs === "done") return pcard("hd", cs, "Visuel HD", hd ? `v${hd.version} validé` : "passé", cmp + redoBox(shot, "hd"));
   const st = shot.status;
   let h = here;
@@ -1736,14 +1811,14 @@ function hdCard(shot, here) {
   } else if (st === "hd_gen") {
     h += `<div class="agentbar">${led("work")}<span>Agrandissement en cours.</span></div>${viewerFor(shot, ["image_hd"], clip, "").html}`;
   } else if (st === "hd_qc") {
-    h += `<div class="agentbar">${led("work")}<span>Le contrôleur compare le visuel HD au visuel draft.</span></div>${cmp}`;
+    h += `<div class="agentbar">${led("work")}<span>Le contrôleur compare le visuel HD au aperçu image.</span></div>${cmp}`;
   } else if (st === "hd_review") {
     h += `<div class="pblock"><h4>Compare et valide</h4>
-        <p class="hint">Fais glisser le curseur : la HD doit garder le visage, le regard, la peau et les détails du visuel draft.</p>
+        <p class="hint">Fais glisser le curseur : la HD doit garder le visage, le regard, la peau et les détails du aperçu image.</p>
         ${cmp}
         <div class="row">
           <button class="btn ok" data-approve="${shot.id}">Valider le visuel HD</button>
-          <button class="btn" data-decision="${shot.id}:use_work_image">Garder le visuel draft</button>
+          <button class="btn" data-decision="${shot.id}:use_work_image">Garder le aperçu image</button>
           <button class="btn ghost" data-openchange="${shot.id}">Demander une modif</button>
         </div>
         ${feedbackBox(shot, "Ce que la HD a perdu ou changé (boucles, regard, grain de peau…)")}</div>`;
@@ -1792,7 +1867,7 @@ function videoModelPicker(shot) {
     const fit = sorted.filter((m) => m.fits); const other = sorted.filter((m) => !m.fits);
     choices = `<div class="models">${fit.map(card).join("")}</div>
       ${other.length ? `<details class="fold"><summary>Autres modèles (moins adaptés à ce plan) : ${other.length}</summary><div class="models">${other.map(card).join("")}</div></details>` : ""}
-      ${providers.filter((p) => !p.usable).length ? `<p class="hint">Sans clé pour l'instant : ${providers.filter((p) => !p.usable).map((p) => esc(p.label)).join(", ")}. Voir la page <a href="#/fournisseurs">Fournisseurs</a>.</p>` : ""}`;
+      ${providers.filter((p) => !p.usable).length ? `<p class="hint">Sans clé pour l'instant : ${providers.filter((p) => !p.usable).map((p) => esc(p.label)).join(", ")}. Voir la page <a href="#/fournisseurs">Services connectés</a>.</p>` : ""}`;
   } else if (open) {
     choices = `<label class="field"><span>Modèle vidéo prévu</span>${modelSelect(clip, shot.model_key || "", `data-shotmodel="${shot.id}"`)}</label>`;
   }
@@ -1825,7 +1900,7 @@ function startImageRow(shot) {
   const start = startVisual(shot);
   return `<div class="startimg">${start ? `<img src="${media(start.path)}" data-zoom="${media(start.path)}" alt="">` : `<div class="none">pas encore de visuel</div>`}
       <div class="stack" style="gap:6px"><b>Image de départ</b>
-        <span class="hint">${start ? (start.kind === "image_hd" ? `Visuel HD v${start.version}` : `Visuel draft v${start.version}`) : "La vidéo partira du visuel validé."}</span>
+        <span class="hint">${start ? (start.kind === "image_hd" ? `Visuel HD v${start.version}` : `Aperçu image v${start.version}`) : "La vidéo partira du visuel validé."}</span>
         ${start ? `<button class="btn small ghost" data-fixvisual="${shot.id}">Corriger ce visuel</button>` : ""}</div></div>`;
 }
 
@@ -2275,7 +2350,7 @@ function renderDecoupageTab(clip) {
       <p class="hint">Saisis tes blocs (intro, couplet, refrain…) et les plans de chaque bloc avec leurs timecodes,
         en écoutant le morceau. Format des temps : <span class="mono">1:04.2</span> ou <span class="mono">64.2</span>.
         Tu peux aussi déposer ton découpage dans le dossier de réalisation : le scénariste le reprendra.
-        Une fois prêt, envoie le tout depuis l'onglet <a href="#/clip/${encodeURIComponent(clip.slug)}/dossier">Dossier</a>.</p>
+        Une fois prêt, envoie le tout depuis l'onglet <a href="#/clip/${encodeURIComponent(clip.slug)}/dossier">Notes et morceau</a>.</p>
       ${clip.script_notes ? `<details class="fold" style="margin-top:10px" open><summary>Notes du scénariste</summary><div><pre class="text">${esc(clip.script_notes)}</pre></div></details>` : ""}
     </div>`;
   }
@@ -2557,6 +2632,7 @@ function renderDossier(clip) {
         <p class="hint">Le scénariste reprend tes timecodes tels quels, puis complète chaque plan
           (cadrage, mouvement, caméra, plan chanté). Il ne crée ni ne déplace aucun plan.</p>
         <div class="row"><button class="btn go" data-submitbrief ${ready ? "" : "disabled"}>Envoyer au scénariste</button></div>
+        ${ready ? "" : `<p class="hint why">Il manque ${!clip.song_path ? "le morceau" : "ton découpage ou ton dossier de réalisation"} : dépose-${!clip.song_path ? "le" : "en un"} ci-dessous, puis le bouton s'active.</p>`}
       </div>`;
   }
   const formats = [["16:9", "Horizontal", "YouTube, écran", 48, 27], ["9:16", "Vertical", "Reels, TikTok, Shorts", 22, 39], ["1:1", "Carré", "Posts", 34, 34]];
@@ -2904,7 +2980,10 @@ function bindClip() {
         return reload();
       }
       if (d.assemble !== undefined) {
-        await api(`/api/clips/${encodeURIComponent(clip.slug)}/assemble`, { method: "POST" });
+        const lab = t.textContent;
+        t.disabled = true; t.textContent = "Montage en cours…";
+        try { await api(`/api/clips/${encodeURIComponent(clip.slug)}/assemble`, { method: "POST" }); }
+        catch (e) { t.disabled = false; t.textContent = lab; throw e; }
         toast("Montage lancé : il apparaît dans une à deux minutes");
         return;
       }
@@ -3277,8 +3356,9 @@ async function showNewClip() {
 
 async function showCharacters() {
   const d = await api("/api/overview");
-  $view.innerHTML = `<div class="pagehead"><h1>Personnages</h1>
+  $view.innerHTML = `<div class="pagehead"><h1>Personnages et décors</h1>
       <span class="sub">Chaque personnage a des versions. Seule une version validée peut jouer dans un clip.</span></div>
+    <p class="hint">Les décors, les objets et les figurants se gèrent clip par clip : ${d.clips.length ? d.clips.map((c) => `<a href="#/clip/${encodeURIComponent(c.slug)}/decors">${esc(c.title)} : décors et objets</a>`).join(", ") : "ouvre un clip, onglet Décors et objets"}.</p>
     <div class="cast">${d.characters.map((c) => `<a class="castcard" href="#/personnages/${encodeURIComponent(c.slug)}">
       <div class="face" style="${c.canon_path ? `background-image:url('${media(c.canon_path)}')` : ""}">${c.canon_path ? "" : "pas encore de canon"}</div>
       <div class="cap"><b>${esc(c.name)}</b><span class="hint">${c.canon_version ? `canon v${c.canon_version}` : "aucune version validée"}</span>
@@ -3371,8 +3451,8 @@ function spendRows(list) {
     <p><b>En attente de ton accord</b> : ${list.length} image${list.length > 1 ? "s" : ""}, environ ${money(total)}
       (${list.every((r) => r.free || !r.est_usd) ? "gratuit" : list.every((r) => r.funding === "credits") ? "payé sur les crédits gratuits" : "payé en argent"}).</p>
     <ul class="hint">${list.slice(0, 8).map((r) => `<li>${esc(r.label)} · ${money(r.est_usd)}</li>`).join("")}${list.length > 8 ? `<li>…</li>` : ""}</ul>
-    <div class="row"><button class="btn go" data-spenddo="approve" data-ids="${list.map((r) => r.id).join(",")}">Lancer · ${money(total)}</button>
-      <button class="btn" data-spenddo="refuse" data-ids="${list.map((r) => r.id).join(",")}">Ne pas lancer</button></div></div>`;
+    <div class="row"><button class="btn go" data-spenddo="approve" data-ids="${list.map((r) => r.id).join(",")}">Générer · ${list.every((r) => r.free || !r.est_usd) ? "0 $" : money(total)}</button>
+      <button class="btn" data-spenddo="refuse" data-ids="${list.map((r) => r.id).join(",")}">Annuler</button></div></div>`;
 }
 
 function mediaGrid(items) {
@@ -3612,7 +3692,8 @@ function renderVersion(ch, v) {
     ${looksSection(ch)}
     ${editable ? `<section class="panel row" style="margin-top:16px"><p class="hint" style="flex:1">Quand la canon, la fiche et le pack te conviennent, valide la version ${v.version}.
         Elle devient la référence de ${esc(ch.name)} pour les prochains clips.</p>
-        <button class="btn ok" data-validate="${v.version}" ${canon ? "" : "disabled"}>Valider la version ${v.version}</button></section>` : ""}`;
+        <button class="btn ok" data-validate="${v.version}" ${canon ? "" : "disabled"}>Valider la version ${v.version}</button></section>
+      ${canon ? "" : `<p class="hint why">Il manque l'image canon de la version ${v.version} : garde ou choisis une image canon ci-dessus, puis le bouton s'active.</p>`}` : ""}`;
 }
 
 async function characterClick(e, ch, v) {
@@ -3747,10 +3828,10 @@ async function showCrew(doc) {
   const d = await api("/api/crew");
   if (doc) {
     const r = await api(`/api/savoir/${encodeURIComponent(doc)}`);
-    $view.innerHTML = `<div class="pagehead"><a href="#/crew">← Crew</a></div><article class="panel mdview">${mdHtml(r.text)}</article>`;
+    $view.innerHTML = `${settingsTabs("crew")}<div class="pagehead"><a href="#/crew">← Équipe</a></div><article class="panel mdview">${mdHtml(r.text)}</article>`;
     return;
   }
-  $view.innerHTML = `<div class="pagehead"><h1>Crew</h1>
+  $view.innerHTML = `${settingsTabs("crew")}<div class="pagehead"><h1>Équipe</h1>
       <span class="sub">L'équipe de Riot Machine : qui fait quoi, quand, et ce que chacun connaît. Toi, tu écris, tu choisis, tu valides.</span></div>
     ${(d.departements.length ? d.departements : [{ nom: "", role: "" }]).map((dep) => {
       const members = d.crew.filter((a) => !dep.nom || a.departement === dep.nom);
@@ -3812,7 +3893,7 @@ async function showProviders() {
       <td class="mono">${r.refaits}</td><td class="mono">${r.echecs}</td>
       <td class="hint">${r.retours.slice(-3).map(esc).join("<br>")}</td></tr>`).join("")
     : `<tr><td colspan="6" class="hint">Pas encore de vidéo jugée.</td></tr>`;
-  $view.innerHTML = `<div class="pagehead"><h1>Fournisseurs</h1>
+  $view.innerHTML = `${settingsTabs("fournisseurs")}<div class="pagehead"><h1>Services connectés</h1>
       <span class="sub">Règle : le moins cher qui est adapté au plan, crédits gratuits d'abord. Détail dans docs/PROCESS.md et docs/FOURNISSEURS.md.</span></div>
     <div class="clips" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${provs}</div>
     <div class="panel" style="margin-top:18px"><div class="panel-head"><h2>Images : quel modèle pour quoi</h2>
@@ -3882,20 +3963,24 @@ refreshSys();
 router();
 
 
-/* ---------- dépenses à valider ---------- */
+/* ---------- Décisions : tout ce qui attend un oui de Michael ----------
+   Argent et créatif séparés, coût exact sur chaque ligne. Regroupe l'ancienne liste « À faire » et la page Dépenses. */
 const FUNDING_LABEL = { credits: "crédits gratuits", cash: "payé en argent" };
 const SPEND_SWITCHABLE = ["image", "element_image", "character_asset"];
-const ACTION_LABEL = { image: "Visuel draft", image_hd: "Visuel HD", canon_hd: "Canon HD", character_asset: "Pack de référence" };
+const ACTION_LABEL = { image: "Aperçu image", image_hd: "Visuel HD", canon_hd: "Canon HD", character_asset: "Pack de référence" };
 
-async function showSpend(focus) {
-  const d = await api("/api/spend");
-  const groups = {};
+async function showSpend(focus) { return showDecisions(focus); }
+
+async function showDecisions(focus) {
+  const d = await api("/api/decisions");
   const gkey = (r) => r.clip_slug ? `clip:${r.clip_slug}` : `perso:${r.character_slug || ""}`;
-  for (const r of d.pending) {
-    const g = r.clip_slug ? `Clip ${r.clip_slug}` : `Personnage ${r.character_slug || ""}`;
-    (groups[g] = groups[g] || []).push(r);
-  }
-  const credits = Object.values(d.credits).map((c) => `${esc(c.label)} : ${money(c.remaining)} restants`).join(" · ");
+  const gname = (r) => r.clip_slug ? (r.clip_title || "Clip") : (r.character_name || "Personnage");
+  const groupBy = (list) => {
+    const groups = {};
+    for (const r of list) (groups[gkey(r)] = groups[gkey(r)] || []).push(r);
+    return Object.values(groups);
+  };
+  const credits = Object.values(d.credits).map((c) => `${esc(c.label)} : ${money(c.remaining)} restants${c.expires_soon ? " (expire bientôt)" : ""}`).join(" · ");
   // quota du jour épuisé chez un fournisseur gratuit : le lancement échouerait, on propose un autre modèle gratuit
   const out = d.quota_out || {};
   const provOf = (k) => ((k || "").includes(":") ? k.split(":")[0] : null);
@@ -3904,63 +3989,159 @@ async function showSpend(focus) {
   const outBanner = Object.keys(out).length ? `<div class="actionbox" style="border-color:#ffb02e88"><b>Limite gratuite du jour atteinte : ${Object.keys(out).map((p) => esc(PROV[p] || p)).join(", ")}.</b>
       <p class="hint">${out.cloudflare ? "Cloudflare : tous ses modèles sont touchés, la limite revient à 1 h du matin. " : ""}${out.huggingface ? "Hugging Face : GPU gratuit refusé (limite du jour ou file pleine), réessaie dans quelques heures. " : ""}
         Une demande lancée sur un fournisseur épuisé échouerait : passe-la sur un autre modèle gratuit (bouton sur chaque ligne), ou attends.</p></div>` : "";
+  const cost = (r) => (r.free ? "0 $" : money(r.est_usd));
   const card = (r) => {
     const dead = out[provOf(r.model_key)] && SPEND_SWITCHABLE.includes(r.action);
+    const ids = r.ids.join(",");
     return `
     <div class="spend-item">
-      <div class="row"><b>${esc(r.label)}</b><span class="spacer"></span><span class="spend-cost">${r.free ? "gratuit" : money(r.est_usd)}</span></div>
+      <div class="row"><b>${esc(r.label)}</b><span class="spacer"></span><span class="spend-cost">${cost(r)}</span></div>
       <p class="hint">${esc(ACTION_LABEL[r.action] || r.action)} · ${esc(r.model_label || "")} · ${r.free ? "gratuit" : esc(FUNDING_LABEL[r.funding] || r.funding)}</p>
       ${dead ? `<p class="hint" style="color:var(--amber)">⚠ ${esc(r.model_label)} : limite du jour atteinte, ce lancement échouerait.</p>
         <div class="row" style="gap:8px">${alts.length ? alts.slice(0, 2).map((m) => `<button class="btn small go" data-spendmodel="${r.id}:${esc(m.id)}" title="${esc(m.limites || "")}">Passer sur ${esc(m.label)}</button>`).join("")
           : `<span class="hint">Aucun autre modèle gratuit disponible aujourd'hui.</span>`}</div>` : ""}
       ${r.detail ? `<details><summary class="hint">Ce qui sera demandé</summary><p class="mono spend-detail">${esc(r.detail)}</p></details>` : ""}
       <div class="row">
-        <button class="btn small ${dead ? "ghost" : "go"}" data-spend="approve" data-ids="${r.id}">${dead ? "Lancer quand même" : `Lancer · ${r.free ? "gratuit" : money(r.est_usd)}`}</button>
-        <button class="btn small" data-spend="refuse" data-ids="${r.id}">Ne pas lancer</button>
+        <button class="btn small ${dead ? "ghost" : "go"}" data-spend="approve" data-ids="${ids}">${dead ? "Générer quand même" : `Générer · ${cost(r)}`}</button>
+        <button class="btn small" data-spend="refuse" data-ids="${ids}">Annuler</button>
       </div>
     </div>`; };
-  const blocks = Object.entries(groups).map(([g, items]) => {
-    const total = items.reduce((a, r) => a + r.est_usd, 0);
-    return `<section class="panel stack" data-g="${esc(gkey(items[0]))}">
-      <div class="row"><h2>${esc(g)}</h2><span class="spacer"></span>
-        ${items.length > 1 ? `<button class="btn go" data-spend="approve" data-ids="${items.map((r) => r.id).join(",")}">Tout lancer (${items.length}) · ${items.every((r) => r.free) ? "gratuit" : money(total)}</button>` : ""}</div>
-      ${items.map(card).join("")}
-    </section>`;
-  }).join("");
-  const recent = d.recent.slice(0, 10).map((r) => `<li>${esc(r.label)} · ${money(r.est_usd)} · <i>${esc({approved: "accordée, lancement en cours", refused: "non lancée", done: "lancée", failed: "échec : " + (r.note || "")}[r.status] || r.status)}</i></li>`).join("");
+  const section = (title, list, hint) => {
+    if (!list.length) return "";
+    const groups = groupBy(list).map((items) => {
+      const total = items.reduce((a, r) => a + r.est_usd, 0);
+      const allIds = items.flatMap((r) => r.ids).join(",");
+      return `<section class="panel stack" data-g="${esc(gkey(items[0]))}">
+        <div class="row"><h3>${esc(gname(items[0]))}</h3><span class="spacer"></span>
+          ${items.length > 1 ? `<button class="btn go" data-spend="approve" data-ids="${allIds}">Tout générer (${items.length}) · ${items.every((r) => r.free) ? "0 $" : money(total)}</button>` : ""}</div>
+        ${items.map(card).join("")}</section>`;
+    }).join("");
+    return `<div class="dsec"><h2>${title}</h2>${hint ? `<p class="hint">${hint}</p>` : ""}${groups}</div>`;
+  };
+  const recent = d.recent.slice(0, 10).map((r) => `<li>${esc(r.label.replace("aperçu image", "aperçu image"))} · ${money(r.est_usd)} · <i>${esc({approved: "accordée, lancement en cours", refused: "non lancée", done: "lancée", failed: "échec : " + (r.note || "")}[r.status] || r.status)}</i></li>`).join("");
+  const creative = d.creative.length ? `<div class="dsec"><h2>Créatif : à valider</h2>
+      <p class="hint">Ce qui attend ton regard ou ton choix. Chaque ligne mène à l'endroit exact.</p>
+      <ul class="declist">${d.creative.map((x) => `<li><a href="${x.href}" data-todo="${esc(x.href)}">${led("review")}<span>${esc(x.label)}</span><span class="go-link">Ouvrir →</span></a></li>`).join("")}</ul></div>` : "";
+  const legacy = d.legacy.length ? `<details class="fold legacyfold"><summary>Ancien parcours (v1) : ${d.legacy.length} ligne${d.legacy.length > 1 ? "s" : ""} à valider</summary>
+      <ul class="declist">${d.legacy.map((x) => `<li><a href="${x.href}" data-todo="${esc(x.href)}">${led("wait")}<span>${esc(x.label)}</span></a></li>`).join("")}</ul></details>` : "";
+  const nPaid = d.paid.length, nFree = d.free.length, nCr = d.creative.length;
   $view.innerHTML = `
-    <div class="pagehead"><h1>Dépenses à valider</h1></div>
+    <div class="pagehead"><h1>Décisions</h1></div>
+    <div class="notions">
+      <span class="notion ${d.to_commit_usd ? "money" : ""}"><b>${moneyShort(d.to_commit_usd)}</b> à engager</span>
+      <span class="notion"><b>${nFree}</b> aperçu${nFree > 1 ? "s" : ""} gratuit${nFree > 1 ? "s" : ""} en attente</span>
+      <span class="notion"><b>${nCr}</b> choix créatif${nCr > 1 ? "s" : ""} à valider</span>
+    </div>
     <div class="stack">
-      <p class="hint">Rien de payant ne part sans ton accord, même sur les crédits gratuits. Chaque ligne indique ce qui sera généré, avec quel modèle et pour combien.
-        Les vidéos ont leur propre validation, dans le plan vidéo de chaque plan, coût compris.</p>
-      ${credits ? `<p class="mono">${credits}</p>` : ""}
+      <p class="hint">Rien de payant ne part sans ton accord, même sur les crédits gratuits. Chaque ligne dit ce qui sera généré, avec quel modèle et pour combien.
+        Les vidéos se tournent depuis l'onglet Tournage du clip, avec leur coût exact.</p>
+      ${credits ? `<p class="mono hint">${credits}</p>` : ""}
       ${outBanner}
-      ${blocks || `<p class="empty">Aucune dépense en attente.</p>`}
-      ${recent ? `<section class="panel"><h2>Dernières décisions</h2><ul class="hint">${recent}</ul></section>` : ""}
+      ${creative}
+      ${section("Argent : à engager", d.paid, nPaid ? "Ces générations coûtent de l'argent ou des crédits. Le montant exact est sur chaque bouton." : "")}
+      ${nPaid ? "" : `<div class="dsec"><h2>Argent : à engager</h2><p class="empty small">Rien à payer : <b>0 $</b> à engager.</p></div>`}
+      ${section("Aperçus gratuits en attente", d.free, "Aucune dépense : ces aperçus sont générés par des modèles gratuits, mais ils attendent quand même ton accord.")}
+      ${!nPaid && !nFree && !nCr ? `<p class="empty">Rien n'attend ta décision.</p>` : ""}
+      ${recent ? `<details class="fold"><summary>Dernières décisions</summary><ul class="hint">${recent}</ul></details>` : ""}
+      ${legacy}
     </div>`;
+  // R-F4 : une ligne mène à l'endroit exact ; la régie mémorise d'où l'on vient pour y revenir
+  $view.querySelectorAll("[data-todo]").forEach((a) => a.addEventListener("click", () => {
+    state.back = { hash: "#/decisions", text: "← Retour aux décisions", todo: a.dataset.todo };
+  }));
+  if (state.todoReturn) {
+    const href = state.todoReturn; state.todoReturn = null;
+    spotlight([...$view.querySelectorAll("[data-todo]")].find((a) => a.dataset.todo === href)?.closest("li"));
+  }
   if (focus) spotlight($view.querySelector(`[data-g="${CSS.escape(focus)}"]`));
   $view.querySelectorAll("[data-spendmodel]").forEach((b) => b.addEventListener("click", async () => {
     b.disabled = true;
     const i = b.dataset.spendmodel.indexOf(":");
     try {
       await api(`/api/spend/${b.dataset.spendmodel.slice(0, i)}/model`, { json: { model: b.dataset.spendmodel.slice(i + 1) } });
-      toast("Modèle changé : tu peux lancer");
-      await showSpend(focus);
+      toast("Modèle changé : tu peux générer");
+      await showDecisions(focus);
     } catch (e) { toast(e.message, "err"); b.disabled = false; }
   }));
   $view.querySelectorAll("[data-spend]").forEach((b) => b.addEventListener("click", async () => {
-    b.disabled = true;
+    const label = b.textContent;
+    $view.querySelectorAll("[data-spend]").forEach((x) => { x.disabled = true; });
+    b.textContent = b.dataset.spend === "approve" ? "Envoi…" : "Annulation…";
     try {
       const ids = b.dataset.ids.split(",").map(Number);
       await api("/api/spend/decide", { json: { ids, decision: b.dataset.spend } });
-      toast(b.dataset.spend === "approve" ? "Lancé : la génération part dans moins d'une minute" : "Pas lancé");
+      toast(b.dataset.spend === "approve" ? "Accordé : la génération part dans moins d'une minute" : "Annulé : rien n'est généré");
       await refreshSys();
-      // R-F4 : venu de « À faire » et plus rien à décider dans ce groupe : retour à la liste
-      const left = (await api("/api/spend")).pending.filter((r) => !focus || gkey(r) === focus);
+      // R-F4 : venu d'une ligne de la liste et plus rien à décider dans ce groupe : retour à la liste
+      const nd = await api("/api/decisions");
+      const left = [...nd.paid, ...nd.free].filter((r) => !focus || gkey(r) === focus);
       if (state.back && state.back.todo && !left.length && goBack()) return;
-      await showSpend(focus);
-    } catch (e) { toast(e.message, "err"); b.disabled = false; }
+      await showDecisions(focus);
+    } catch (e) { toast(e.message, "err"); $view.querySelectorAll("[data-spend]").forEach((x) => { x.disabled = false; }); b.textContent = label; }
   }));
+}
+
+/* ---------- Réglages : état de la machine, équipe, services connectés ---------- */
+
+function settingsTabs(active) {
+  const t = [["reglages", "#/reglages", "État de la machine"], ["crew", "#/crew", "Équipe"], ["fournisseurs", "#/fournisseurs", "Services connectés"]];
+  return `<nav class="tabs settabs" aria-label="Réglages">${t.map(([k, h, l]) => `<a href="${h}" class="${active === k ? "on" : ""}">${l}</a>`).join("")}</nav>`;
+}
+
+async function showReglages() {
+  const [d, prov] = await Promise.all([refreshSys().then((x) => x || api("/api/overview")), api("/api/providers")]);
+  const running = d.agents_running.length;
+  const provs = prov.providers.filter((p) => p.implemented);
+  const st = (p) => (!p.enabled ? ["désactivé", "wait"] : p.usable || p.has_key ? ["branché", "done"] : ["clé manquante", "review"]);
+  $view.innerHTML = `
+    <div class="pagehead"><h1>Réglages</h1></div>
+    ${settingsTabs("reglages")}
+    <div class="stack">
+      <section class="panel stack"><h2>État de la machine</h2>
+        <ul class="statlist">
+          <li>${led(d.jobs_running ? "work" : "wait")}<span>${plural(d.jobs_running, "génération")} en cours chez les fournisseurs</span></li>
+          <li>${led(running ? "work" : "wait")}<span>Agents Claude : ${running ? "au travail" : "en veille"}</span></li>
+          <li>${led("wait")}<span>Claude aujourd'hui : ${money(d.claude_today_usd || 0)} <a href="#/budget">voir le budget</a></span></li>
+        </ul></section>
+      <section class="panel stack"><div class="row"><h2>Services connectés</h2><span class="spacer"></span><a class="btn small" href="#/fournisseurs">Gérer les clés</a></div>
+        <p class="hint">Les services sans clé ne génèrent rien.</p>
+        <ul class="statlist">${provs.map((p) => { const [l, c] = st(p); return `<li>${led(c)}<span>${esc(p.label.replace(/ \(.*\)$/, ""))}</span><span class="spacer"></span><span class="hint">${l}</span></li>`; }).join("")}</ul></section>
+      <section class="panel stack"><div class="row"><h2>Équipe</h2><span class="spacer"></span><a class="btn small" href="#/crew">Ouvrir l'équipe</a></div>
+        <p class="hint">Les agents de la machine, ce que chacun fait et ce qu'il a appris.</p></section>
+    </div>`;
+}
+
+/* ---------- Budget : soldes, dépenses par clip, consommation de Claude ---------- */
+
+async function budgetTop() {
+  const b = await api("/api/budget");
+  const credits = Object.values(b.credits);
+  const html = `<div id="budget-top" class="stack">
+      <div class="pagehead"><h1>Budget</h1></div>
+      <section class="panel stack"><h2>Soldes des crédits</h2>
+        ${credits.length ? `<ul class="statlist">${credits.map((c) => `<li><b>${esc(c.label)}</b><span class="spacer"></span>
+          <span class="mono">${money(c.remaining)} restants sur ${money(c.usd)}</span>${c.expires ? `<span class="hint">jusqu'au ${esc(c.expires)}${c.expires_soon ? " (bientôt)" : ""}</span>` : ""}</li>`).join("")}</ul>`
+          : `<p class="hint">Aucun crédit gratuit actif.</p>`}</section>
+      <section class="panel stack"><h2>Dépenses par clip</h2>
+        <ul class="statlist">${b.clips.map((c) => `<li><a href="#/clip/${encodeURIComponent(c.slug)}"><b>${esc(c.title)}</b></a><span class="spacer"></span>
+          <span class="mono">${money(c.cost_usd)}${c.budget_usd ? ` sur ${money(c.budget_usd)}` : ""}</span></li>`).join("")}</ul>
+        <p class="hint">${moneyShort(b.spend.to_commit_usd)} à engager, ${plural(b.spend.free_n, "aperçu gratuit")} en attente : voir <a href="#/decisions">Décisions</a>.</p></section>
+    </div>`;
+  const view = document.getElementById("view");
+  if (!view.querySelector("#budget-top")) {
+    view.insertAdjacentHTML("afterbegin", html);
+    const h = [...view.querySelectorAll(".pagehead h1")].find((x) => x.textContent.startsWith("Consommation"));
+    if (h) h.className = "h2like";
+  }
+}
+
+async function showBudget() {
+  if (!showConso.__budget) {
+    const orig = showConso;
+    showConso = async function () { await orig(); if (state.page === "budget") await budgetTop().catch(() => {}); };
+    showConso.__budget = true;
+  }
+  await showConso();
 }
 
 
@@ -4053,7 +4234,7 @@ async function loadDecors(clip, keep = false) {
           <div class="row" style="gap:8px">
             ${modelPicker(`eldraft:${e.id}`, rememberOpts(`eldraft:${e.id}`, freeOnly(d.image_models?.[e.kind])))}
             <button class="btn ${drafts.length ? "" : "go"}" data-eldrafts="${e.id}" ${d.drafts_usable ? "" : "disabled"}>${draftProp.length || drafts.length ? "Créer 2 autres brouillons" : "Créer 2 brouillons"} · gratuit</button>
-            <span class="hint">${d.drafts_usable ? `Gratuit, à partir ${inspi.length ? `de tes ${Math.min(inspi.length, 4)} image${inspi.length > 1 ? "s" : ""} de l'étape 1` : "de ton instruction seule"}. De quelques secondes à deux minutes.` : "Aucune option gratuite branchée (page Fournisseurs)."}</span></div>
+            <span class="hint">${d.drafts_usable ? `Gratuit, à partir ${inspi.length ? `de tes ${Math.min(inspi.length, 4)} image${inspi.length > 1 ? "s" : ""} de l'étape 1` : "de ton instruction seule"}. De quelques secondes à deux minutes.` : "Aucune option gratuite branchée (page Services connectés)."}</span></div>
           <details class="fold"><summary>Ou dépose ton propre brouillon</summary><div class="stack" style="gap:6px">
             ${dropZone(`el:${e.id}:draft`, "Déposer ton brouillon", "png, jpg ou webp", "image/*", false)}</div></details>
         </div>
@@ -4200,6 +4381,7 @@ async function loadDecors(clip, keep = false) {
     if (!t) return;
     const dd = t.dataset;
     const reload = () => loadDecors(clip);
+    const label0 = t.textContent;
     try {
       if (await lookAction(dd, reload)) return;
       if (await styleAction(dd, reload)) return;
@@ -4308,7 +4490,11 @@ async function loadDecors(clip, keep = false) {
         await api(`/api/element-images/${id}`, { json: { decision } });
         toast(decision === "keep" ? "Gardée comme référence" : decision === "use" ? "Image gardée telle quelle : elle sert de référence aux plans" : "Retirée"); return reload();
       }
-    } catch (err) { toast(err.message, "err"); reload(); }
+    } catch (err) {
+      // pas de rechargement : le texte saisi reste en place, le bouton redevient actif
+      t.disabled = false; t.textContent = label0;
+      toast(err.message, "err");
+    }
   };
 }
 
@@ -4508,7 +4694,7 @@ function focusShotCard() {
 }
 
 /* à l'arrivée sur Références depuis un @ : ouvrir la fiche visée et la montrer */
-/* sous-menu de l'onglet Références : une seule famille affichée à la fois (ou tout) */
+/* sous-menu de l'onglet Décors et objets : une seule famille affichée à la fois (ou tout) */
 function applyRefSec(clip) {
   const box = document.getElementById("decors-tab");
   if (!box) return;
@@ -4579,7 +4765,7 @@ function mentionDraw() {
   mention.box.innerHTML = mention.items.map((e, i) => `<div class="mi ${i === mention.sel ? "on" : ""}" data-mi="${i}">
       ${e.thumb ? `<img src="${media(e.thumb)}" alt="">` : `<span class="none"></span>`}
       <span><b>${esc(e.name)}</b><span class="hint">${({ perso: "Personnage", tenue: "Tenue", decor: "Décor", objet: "Objet", figurant: "Figurant" })[e.kind]} · @${esc(e.slug)}</span></span></div>`).join("")
-    || `<div class="mi"><span class="hint">Rien de ce nom : crée le personnage (Personnages) ou l'élément (onglet Références).</span></div>`;
+    || `<div class="mi"><span class="hint">Rien de ce nom : crée le personnage (Personnages) ou l'élément (onglet Décors et objets).</span></div>`;
   mention.box.hidden = false;
 }
 document.addEventListener("input", (ev) => {

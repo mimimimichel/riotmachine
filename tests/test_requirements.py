@@ -430,7 +430,7 @@ def test_r_f4_a_faire_mene_au_bon_endroit(studio):
 
     js = (Path(production.__file__).parent / "regie" / "static" / "app.js").read_text()
     assert "data-todo" in js and "function goBack" in js and "function closeShot" in js
-    assert 'sub === "avalider"' in js and "focusToSort" in js and "showSpend(arg)" in js
+    assert 'sub === "avalider"' in js and "focusToSort" in js and "showDecisions(arg)" in js
 
 
 def test_r_f5_a_faire_suit_les_blocs(studio):

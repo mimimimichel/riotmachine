@@ -92,14 +92,17 @@ def overview() -> dict[str, Any]:
             "AND a.kind IN ('image_hd','image') AND a.status IN ('validated','ready') AND a.path IS NOT NULL "
             "ORDER BY (a.status='validated') DESC, s.num LIMIT 1", (c["slug"],)).fetchone()
         c["poster"] = poster["path"] if poster else None
-        c["to_review"] += 0
+        c["progress"] = clip_progress(conn, c)
+    todo = _todo(conn, clips, characters)
     jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
     running = conn.execute("SELECT clip_slug FROM agent_runs WHERE ended_at IS NULL").fetchall()
     return {"clips": clips, "characters": characters, "jobs_running": jobs,
             "agents_running": [r["clip_slug"] for r in running],
             "agents_pending": conn.execute("SELECT COUNT(*) FROM agent_queue WHERE status='pending'").fetchone()[0],
             "claude_today_usd": round(agents_mod.spent_today(conn), 2),
-            "providers": routing.providers(), "spend": _spend_summary(conn), "todo": _todo(conn, clips, characters)}
+            "providers": routing.providers(), "spend": _spend_summary(conn), "todo": todo,
+            "decisions": {"creative_n": sum(1 for t in todo if t.get("kind") not in ("spend", "legacy")),
+                          "legacy_n": sum(1 for t in todo if t.get("kind") == "legacy")}}
 
 
 def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any]]:
@@ -121,9 +124,9 @@ def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any
         grp = f"clip:{r['clip_slug']}" if r["clip_slug"] else f"perso:{r['character_slug'] or ''}"
         bn = r["bnum"] if r["bnum"] is not None else LAST
         key = (order.get(r["clip_slug"], LAST), LAST + bn, 1, 0) if r["clip_slug"] else (LAST, LAST, 1, 0)
-        old = "Ancien parcours · " if r["clip_slug"] else ""
+        old = ""
         items.append((key, {"label": f"{old}{who} : {blk(bn)}{r['n']} génération{'s' if r['n'] > 1 else ''} à lancer ou refuser (~{r['usd']:.2f} $)",
-                            "href": f"#/depenses/{grp}", "block": r["bnum"]}))
+                            "href": f"#/depenses/{grp}", "block": r["bnum"], "kind": "spend"}))
     gate_label = {"image_review": "visuel", "hd_review": "visuel HD", "video_review": "plan vidéo",
                   "draft_review": "vidéo draft", "final_review": "final"}
     for c in clips:
@@ -136,10 +139,10 @@ def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any
                    if left else "à valider")
             bn = left[0]["num"] if left else LAST
             items.append(((ci, bn, 0, 0), {"label": f"{c['title']} : découpage, {lab}",
-                                            "href": base + "/decoupage/avalider", "block": left[0]["num"] if left else None}))
+                                            "href": base + "/decoupage/avalider", "block": left[0]["num"] if left else None, "kind": "decoupage"}))
         if c.get("scenario_status") == "proposed":
             items.append(((ci, LAST, 0, 0), {"label": f"{c['title']} : propositions du scénariste à relire",
-                                              "href": base + "/dossier", "block": None}))
+                                              "href": base + "/dossier", "block": None, "kind": "scenario"}))
         marks = ",".join("?" * len(gate_label))
         waiting = conn.execute(f"SELECT s.id, s.num, s.status, b.num bnum FROM shots s LEFT JOIN blocks b ON b.id=s.block_id "
                                f"WHERE s.clip_slug=? AND s.deleted_at IS NULL AND s.status IN ({marks}) "
@@ -151,16 +154,16 @@ def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any
                               (c["slug"],)):
             items.append(((ci, 0, 1, r["qnum"]), {"label": f"{c['title']} : séquence {r['qnum']} « {r['qname']} », "
                                                            f"{r['n']} plan{'s' if r['n'] > 1 else ''} à dérusher",
-                                                  "href": f"{base}/tournage/d/{r['sid']}", "block": None}))
+                                                  "href": f"{base}/tournage/d/{r['sid']}", "block": None, "kind": "derush"}))
         for s in waiting[:8]:
             bn = s["bnum"] if s["bnum"] is not None else LAST
             items.append(((ci, LAST + bn, 3, s["num"]), {"label": f"Ancien parcours · {c['title']} : {blk(bn)}plan {s['num']}, {gate_label[s['status']]} à valider",
-                                                   "href": f"{base}/plans/p/{s['id']}", "block": s["bnum"]}))
+                                                   "href": f"{base}/plans/p/{s['id']}", "block": s["bnum"], "kind": "legacy"}))
         if len(waiting) > 8:
             rest = waiting[8:]
             bn = rest[0]["bnum"] if rest[0]["bnum"] is not None else LAST
             items.append(((ci, LAST + bn, 3, rest[0]["num"]), {"label": f"Ancien parcours · {c['title']} : {len(rest)} autres plans à valider",
-                                                         "href": base + "/plans", "block": rest[0]["bnum"]}))
+                                                         "href": base + "/plans", "block": rest[0]["bnum"], "kind": "legacy"}))
         # une référence à trier compte pour le premier bloc qui s'en sert
         for e in conn.execute("SELECT e.slug, e.name, COUNT(DISTINCT i.id) n, "
                               "(SELECT MIN(b.num) FROM shot_elements se JOIN shots s ON s.id=se.shot_id AND s.deleted_at IS NULL "
@@ -169,22 +172,195 @@ def _todo(conn, clips: list[dict], characters: list[dict]) -> list[dict[str, Any
                               "WHERE e.clip_slug=? AND i.status='proposed' GROUP BY e.id ORDER BY e.name", (c["slug"],)):
             bn = e["bnum"] if e["bnum"] is not None else LAST
             items.append(((ci, bn, 2, 0), {"label": f"{c['title']} : {blk(bn)}{e['name']}, {e['n']} image{'s' if e['n'] > 1 else ''} à garder ou écarter",
-                                            "href": f"{base}/decors/ref/{e['slug']}", "block": e["bnum"]}))
+                                            "href": f"{base}/decors/ref/{e['slug']}", "block": e["bnum"], "kind": "ref"}))
     n_agents = conn.execute("SELECT COUNT(*) FROM agent_queue WHERE status='pending'").fetchone()[0]
     if n_agents:
         items.append(((-1, 0, 0, 0), {"label": f"{n_agents} passage{'s' if n_agents > 1 else ''} d'agent Claude à accorder ou refuser",
-                                       "href": "#/conso", "block": None}))
+                                       "href": "#/conso", "block": None, "kind": "agent"}))
     for ch in characters:
         if ch.get("to_review"):
             items.append(((LAST, LAST, 2, 0), {"label": f"{ch['name']} : {ch['to_review']} image{'s' if ch['to_review'] > 1 else ''} "
-                                                         "à garder ou écarter", "href": f"#/personnages/{ch['slug']}/trier", "block": None}))
+                                                         "à garder ou écarter", "href": f"#/personnages/{ch['slug']}/trier", "block": None, "kind": "perso"}))
     items.sort(key=lambda kv: kv[0])
     return [it for _, it in items]
 
 
+def _dedupe_spend(conn, rows: list[dict]) -> list[dict]:
+    """Une seule ligne par demande identique (même cible, même modèle, même texte) ; `ids` garde tous les doublons.
+    Les libellés parlent à Michael : titre du clip, nom du personnage, « aperçu image »."""
+    titles = {r["slug"]: r["title"] for r in conn.execute("SELECT slug, title FROM clips")}
+    names = {r["slug"]: r["name"] for r in conn.execute("SELECT slug, name FROM characters")}
+    seen: dict[tuple, dict] = {}
+    out: list[dict] = []
+    for r in rows:
+        key = (r["action"], r["clip_slug"], r["character_slug"], r["shot_id"], r["model_key"], r["label"])
+        if key in seen:
+            seen[key]["ids"].append(r["id"])
+            continue
+        r = dict(r)
+        r["ids"] = [r["id"]]
+        label = r["label"].replace("visuel draft", "aperçu image")
+        slug = r.get("character_slug")
+        if slug and names.get(slug) and label.startswith(slug + " "):
+            label = names[slug] + label[len(slug):]
+        r["label"] = label
+        r["clip_title"] = titles.get(r["clip_slug"]) if r["clip_slug"] else None
+        r["character_name"] = names.get(slug) if slug else None
+        seen[key] = r
+        out.append(r)
+    return out
+
+
 def _spend_summary(conn) -> dict[str, Any]:
-    r = conn.execute("SELECT COUNT(*), COALESCE(SUM(est_usd),0) FROM spend_requests WHERE status='pending'").fetchone()
-    return {"pending": r[0], "usd": round(r[1], 2)}
+    """Un chiffre par notion : de l'argent à engager (lignes payantes) et des aperçus gratuits en attente."""
+    rows = _dedupe_spend(conn, production.spend_requests(conn, "pending"))
+    paid = [r for r in rows if not r["free"]]
+    free = [r for r in rows if r["free"]]
+    usd = round(sum(r["est_usd"] for r in paid), 2)
+    return {"pending": len(rows), "usd": usd, "paid_n": len(paid), "free_n": len(free), "to_commit_usd": usd}
+
+
+def _credits_view(conn) -> dict[str, dict]:
+    """Soldes des crédits : une seule source, catalogue.reserves (déduit les prises en cours et le décalage)."""
+    from .. import catalogue, credits
+    st = credits.status(conn)
+    for prov, r in catalogue.reserves(conn).items():
+        if prov in st:
+            st[prov]["remaining"] = r["remaining"]
+            st[prov]["expires_soon"] = r["expires_soon"]
+    return st
+
+
+# --- où en est chaque clip, et la prochaine étape (calculée sur l'état réel) --------------
+
+STEP_LABELS = [("brief", "Brief"), ("analyse", "Analyse"), ("decoupage", "Découpage"),
+               ("tournage", "Tournage"), ("derushage", "Dérushage"), ("montage", "Montage")]
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n > 1 else ''}"
+
+
+def clip_progress(conn, c: dict) -> dict[str, Any]:
+    """Frise des étapes et UNE prochaine étape avec son bouton, d'après les blocs validés, les séquences,
+    les prises à dérusher et le montage. `c` est une ligne de la table clips."""
+    slug = c["slug"]
+    base = f"#/clip/{slug}"
+    blocks = conn.execute("SELECT num, validated FROM blocks WHERE clip_slug=? ORDER BY num", (slug,)).fetchall()
+    b_total = len(blocks)
+    b_ok = sum(1 for b in blocks if b["validated"])
+    todo_blocks = [b["num"] for b in blocks if not b["validated"]]
+    shots = conn.execute(
+        "SELECT s.id, s.sequence_id, COALESCE(b.validated,0) ok FROM shots s LEFT JOIN blocks b ON b.id=s.block_id "
+        "WHERE s.clip_slug=? AND s.deleted_at IS NULL", (slug,)).fetchall()
+    n_shots = len(shots)
+    shootable = [x for x in shots if x["ok"]]
+    filmed = {r[0] for r in conn.execute(
+        "SELECT DISTINCT ts.shot_id FROM take_shots ts JOIN takes t ON t.id=ts.take_id "
+        "WHERE t.clip_slug=? AND t.status='done'", (slug,))}
+    kept = {r[0] for r in conn.execute(
+        "SELECT DISTINCT ts.shot_id FROM take_shots ts JOIN takes t ON t.id=ts.take_id "
+        "WHERE t.clip_slug=? AND t.status='done' AND ts.kept=1", (slug,))}
+    derush = conn.execute(
+        "SELECT t.sequence_id sid, q.num qnum, q.name qname, COUNT(DISTINCT ts.shot_id) n FROM take_shots ts "
+        "JOIN takes t ON t.id=ts.take_id LEFT JOIN sequences q ON q.id=t.sequence_id WHERE t.clip_slug=? "
+        "AND t.status='done' AND ts.verdict IS NULL AND ts.kept=0 GROUP BY t.sequence_id ORDER BY q.num", (slug,)).fetchall()
+    n_derush = sum(r["n"] for r in derush)
+    running = conn.execute("SELECT COUNT(*) FROM takes WHERE clip_slug=? AND status IN ('queued','submitting','running')",
+                           (slug,)).fetchone()[0]
+    todo_shoot = [x for x in shootable if x["id"] not in filmed]
+    montage_dir = production.absp(f"{c.get('dir') or 'clips/' + slug}/montage")
+    has_montage = bool(montage_dir and montage_dir.is_dir() and any(montage_dir.glob("montage-*.mp4")))
+    brief_done = bool(c.get("brief_ready")) or n_shots > 0 or c["stage"] != "script"
+    analyse_done = c.get("bpm") is not None
+    dec_done = b_total > 0 and b_ok == b_total
+    shoot_done = bool(shootable) and not todo_shoot and dec_done
+    derush_done = shoot_done and n_derush == 0 and len(kept) >= len(shootable)
+    done = {"brief": brief_done, "analyse": analyse_done, "decoupage": dec_done, "tournage": shoot_done,
+            "derushage": derush_done, "montage": has_montage and derush_done}
+
+    seq_names = {r["id"]: (r["num"], r["name"]) for r in conn.execute("SELECT id, num, name FROM sequences WHERE clip_slug=?", (slug,))}
+    extra = ""
+    if n_derush:
+        r = derush[0]
+        where = f", en commençant par la séquence {r['qnum']} « {r['qname']} »" if r["qnum"] is not None else ""
+        nxt = {"step": "derushage", "title": "Dérusher les prises rentrées",
+               "text": f"{_plural(n_derush, 'plan')} à garder ou refaire{where}.",
+               "button": "Dérusher", "href": f"{base}/tournage/d/{r['sid']}" if r["sid"] else f"{base}/tournage", "wait": False}
+    elif not brief_done:
+        nxt = {"step": "brief", "title": "Remettre ton brief", "text": "Dépose le morceau, tes idées et le dossier, puis envoie le brief à la machine.",
+               "button": "Ouvrir les notes", "href": f"{base}/dossier", "wait": False}
+    elif not analyse_done:
+        nxt = {"step": "analyse", "title": "La machine analyse le morceau", "text": "Rien à faire : le rythme et les paroles se calculent.",
+               "button": "Voir le clip", "href": base, "wait": True}
+    elif b_total == 0:
+        nxt = {"step": "decoupage", "title": "La machine prépare le découpage", "text": "Rien à faire pour l'instant : tu valideras bloc par bloc.",
+               "button": "Voir le clip", "href": base, "wait": True}
+    elif not dec_done:
+        nxt = {"step": "decoupage", "title": f"Valider le bloc {todo_blocks[0]}",
+               "text": f"{_plural(b_ok, 'bloc')} validé{'s' if b_ok > 1 else ''} sur {b_total}. Les blocs validés peuvent déjà se tourner.",
+               "button": f"Valider le bloc {todo_blocks[0]}", "href": f"{base}/decoupage/avalider", "wait": False}
+        if todo_shoot:
+            extra = f"{_plural(len(todo_shoot), 'plan')} des blocs validés {'attendent' if len(todo_shoot) > 1 else 'attend'} leur tournage."
+    elif running:
+        nxt = {"step": "tournage", "title": "La machine tourne", "text": f"{_plural(running, 'prise')} en cours chez le fournisseur. Rien à faire.",
+               "button": "Voir le tournage", "href": f"{base}/tournage", "wait": True}
+    elif todo_shoot:
+        sid = next((x["sequence_id"] for x in todo_shoot if x["sequence_id"] in seq_names), None)
+        nm = f"la séquence {seq_names[sid][0]} « {seq_names[sid][1]} »" if sid else "la prochaine séquence"
+        nxt = {"step": "tournage", "title": "Tourner", "text": f"{_plural(len(todo_shoot), 'plan')} à tourner. Commence par {nm} : tu vois le coût exact avant d'accorder.",
+               "button": "Voir le plan de tournage", "href": f"{base}/tournage/s/{sid}" if sid else f"{base}/tournage", "wait": False}
+    elif not derush_done:
+        nxt = {"step": "tournage", "title": "Refaire les plans refusés", "text": "Certains plans sont à retourner ou à reprendre.",
+               "button": "Voir le tournage", "href": f"{base}/tournage", "wait": False}
+    elif not has_montage:
+        nxt = {"step": "montage", "title": "Lancer le montage", "text": "Tous les plans sont gardés. Le montage se fait sur le morceau.",
+               "button": "Monter le clip", "href": f"{base}/tournage", "wait": False}
+    else:
+        nxt = {"step": "montage", "title": "Revoir le montage", "text": "Le clip est monté. Tu peux le revoir ou le mettre à jour.",
+               "button": "Revoir le montage", "href": f"{base}/tournage", "wait": False}
+    if extra:
+        nxt["extra"] = extra
+    cur = nxt["step"]
+    steps = [{"key": k, "label": lab, "state": "current" if k == cur else ("done" if done[k] else "todo")} for k, lab in STEP_LABELS]
+    return {"next": nxt, "steps": steps, "blocks_total": b_total, "blocks_validated": b_ok, "shots_filmed": len(filmed),
+            "shots_shootable": len(shootable), "to_derush": n_derush}
+
+
+@app.get("/api/decisions")
+def decisions() -> dict[str, Any]:
+    """Tout ce qui attend un oui de Michael : argent, aperçus gratuits, créatif, et l'ancien parcours en bas."""
+    from .. import image_models
+    conn = _conn()
+    clips = db.rows(conn.execute("SELECT * FROM clips ORDER BY updated_at DESC").fetchall())
+    characters = db.rows(conn.execute("SELECT * FROM characters ORDER BY slug").fetchall())
+    for ch in characters:
+        ch["to_review"] = conn.execute(
+            "SELECT COUNT(*) FROM character_assets ca JOIN character_versions cv ON cv.id=ca.version_id "
+            "WHERE cv.character_slug=? AND ca.status='proposed'", (ch["slug"],)).fetchone()[0]
+    todo = _todo(conn, clips, characters)
+    spend = _dedupe_spend(conn, production.spend_requests(conn, "pending"))
+    creative = [t for t in todo if t.get("kind") not in ("spend", "legacy")]
+    legacy = [t for t in todo if t.get("kind") == "legacy"]
+    paid = [r for r in spend if not r["free"]]
+    free = [r for r in spend if r["free"]]
+    recent = conn.execute("SELECT * FROM spend_requests WHERE status!='pending' ORDER BY id DESC LIMIT 10").fetchall()
+    return {"paid": paid, "free": free, "creative": creative, "legacy": legacy, "recent": [dict(r) for r in recent],
+            "to_commit_usd": round(sum(r["est_usd"] for r in paid), 2),
+            "credits": _credits_view(conn), "quota_out": production.quota_out(conn),
+            "free_models": [m for m in image_models.options("visuel")["models"] if m["free"] and m["usable"]],
+            "count": len(paid) + len(free) + len(creative)}
+
+
+@app.get("/api/budget")
+def budget_view() -> dict[str, Any]:
+    """Soldes des crédits (une seule source), dépenses par clip, consommation de Claude."""
+    conn = _conn()
+    clips = db.rows(conn.execute("SELECT slug, title, budget_usd FROM clips ORDER BY updated_at DESC").fetchall())
+    for c in clips:
+        c["cost_usd"] = round(db.clip_cost(conn, c["slug"]), 2)
+    return {"credits": _credits_view(conn), "clips": clips, "spend": _spend_summary(conn),
+            "claude_today_usd": round(agents_mod.spent_today(conn), 2)}
 
 
 # --- consommation de Claude (R-T1, R-T4) ----------------------------------------------
@@ -230,12 +406,11 @@ def conso_decide(request_id: int, body: AgentDecision) -> dict[str, Any]:
 @app.get("/api/spend")
 def spend_list() -> dict[str, Any]:
     """Dépenses en attente de l'accord de Michael, et les dernières décidées."""
-    from .. import credits
     conn = _conn()
     recent = conn.execute("SELECT * FROM spend_requests WHERE status!='pending' ORDER BY id DESC LIMIT 30").fetchall()
     from .. import image_models
-    return {"pending": production.spend_requests(conn, "pending"), "recent": [dict(r) for r in recent],
-            "credits": credits.status(conn), "summary": _spend_summary(conn),
+    return {"pending": _dedupe_spend(conn, production.spend_requests(conn, "pending")), "recent": [dict(r) for r in recent],
+            "credits": _credits_view(conn), "summary": _spend_summary(conn),
             "quota_out": production.quota_out(conn),
             "free_models": [m for m in image_models.options("visuel")["models"] if m["free"] and m["usable"]]}
 
@@ -260,8 +435,20 @@ class SpendDecision(BaseModel):
 
 @app.post("/api/spend/decide")
 def spend_decide(body: SpendDecision) -> dict[str, Any]:
+    conn = _conn()
     try:
-        n = production.decide_spend(_conn(), body.ids, body.decision, body.note)
+        # une demande en double ne part jamais deux fois : on décide pour la première, les copies sont refusées comme doublons
+        want, dups = [], []
+        seen = set()
+        for r in _dedupe_spend(conn, production.spend_requests(conn, "pending")):
+            if any(i in body.ids for i in r["ids"]):
+                want.append(r["ids"][0])
+                dups += r["ids"][1:]
+                seen.update(r["ids"])
+        want += [i for i in body.ids if i not in seen]
+        n = production.decide_spend(conn, want, body.decision, body.note)
+        if dups:
+            production.decide_spend(conn, dups, "refuse")   # sans note : rien à écrire dans l'historique du plan
     except production.ProductionError as exc:
         raise _error(exc)
     return {"ok": True, "decided": n}
@@ -403,6 +590,7 @@ def clip(slug: str) -> dict[str, Any]:
     snap["agent_running"] = bool(conn.execute(
         "SELECT 1 FROM agent_runs WHERE clip_slug=? AND ended_at IS NULL", (slug,)).fetchone())
     snap["providers"] = routing.providers()
+    snap["progress"] = clip_progress(conn, snap)
     ana = production.absp(f"{snap['dir']}/work/analyse.json")
     try:
         lines = json.loads(ana.read_text(encoding="utf-8")).get("lines", []) if ana and ana.is_file() else []
