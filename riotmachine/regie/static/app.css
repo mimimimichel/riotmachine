@@ -1097,3 +1097,23 @@ pre.prompt { white-space: pre-wrap; font-size: 12px; max-height: 260px; overflow
 .v3 .seqshots input[type=checkbox] { width: 20px; height: 20px; vertical-align: middle; }
 .v3 .btn { min-height: 40px; }
 @media (max-width: 480px) { .v3 .row { flex-wrap: wrap; } .v3 .shootbar .btn { width: 100%; } }
+
+/* ---------- swarm I : impasses côté écran ---------- */
+.nextbox.failed { background: #ff5c5c14; border-color: #ff5c5c66; }
+.nextbox.failed .k { color: var(--red, #ff5c5c); }
+.v3 .pagetitle { margin: 4px 0 0; font-size: 1.15em; }
+.v3 .zonesbar ul { margin: 6px 0 0; padding-left: 18px; }
+.v3 .alert.info { border: 1px solid var(--line-2); background: var(--panel-2); padding: 10px 12px; border-radius: 10px; }
+.v3 .choice.reco { border-color: var(--green, #34d399); }
+.v3 .choice .recomark { font-size: 12px; color: var(--green, #34d399); font-weight: 700; }
+.v3 .seqwait { white-space: normal; overflow: visible; text-overflow: clip; }
+.v3 .montagebox video { max-height: 60vh; background: #000; border-radius: 8px; }
+.v3 .abandon { margin-top: 4px; }
+.blockwhy { flex: 1 1 100%; font-size: 13px; color: var(--muted); }
+.blockwhy[hidden] { display: none; }
+@media (max-width: 640px) {
+  /* téléphone : les onglets du clip défilent sans couper les mots, rien ne se cache sous la barre du bas */
+  .tabs { overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .tabs a { flex: none; white-space: nowrap; }
+  #view, main, .view { padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)); }
+}

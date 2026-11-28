@@ -645,9 +645,9 @@ function decisionsBanner(d) {
     <span>${bits.join(" · ")}</span><span class="spacer"></span><span class="go-link">Voir les décisions →</span></a>`;
 }
 
-function stepLabelOf(key) { return (STEP_FRISE.find((s) => s[0] === key) || [key, key])[1]; }
-const STEP_FRISE = [["brief", "Brief"], ["analyse", "Analyse"], ["decoupage", "Découpage"],
-  ["tournage", "Tournage"], ["derushage", "Dérushage"], ["montage", "Montage"]];
+function stepLabelOf(key) { return (STEP_FRISE.find((s) => s[0] === key) || [key, "Prochaine étape"])[1]; }
+const STEP_FRISE = [["brief", "Brief"], ["analyse", "Analyse"], ["decoupage", "Découpage"], ["visuels", "Visuels"],
+  ["tournage", "Tournage"], ["derushage", "Dérushage"], ["montage", "Montage"], ["agent_echec", "Agent en échec"]];
 
 /* l'étape où en est le clip, dite avec les vrais chiffres (blocs validés, séquences, prises) */
 function clipStatus(c) {
@@ -657,22 +657,84 @@ function clipStatus(c) {
     if (p.blocks_total && p.blocks_validated) return [`Découpage : ${plural(p.blocks_validated, "bloc")} validé${p.blocks_validated > 1 ? "s" : ""} sur ${p.blocks_total}`, "work"];
     if (c.stage === "decoupage_review") return ["Découpage à valider", "review"];
   }
+  if (p && p.next && p.next.step === "agent_echec") return ["L'agent a échoué", "failed"];
   if (p && c.stage === "production" && p.next) return [stepLabelOf(p.next.step) + (p.next.wait ? " en cours" : ""), p.next.wait ? "work" : "review"];
   return STAGE_LABEL[c.stage] || [c.stage, "wait"];
 }
 
+/* la frise porte toujours l'étape « Visuels » entre le découpage et le tournage, même si le serveur ne l'envoie pas */
+function friseSteps(p) {
+  const steps = (p.steps || []).slice();
+  if (steps.some((s) => s.key === "visuels")) return steps;
+  const i = steps.findIndex((s) => s.key === "tournage");
+  if (i < 0) return steps;
+  const cur = p.next && p.next.step === "visuels";
+  const after = steps[i].state;   // les visuels sont derrière nous dès que le tournage est commencé
+  steps.splice(i, 0, { key: "visuels", label: "Visuels", state: cur ? "current" : after === "done" || after === "current" ? "done" : "todo" });
+  return steps;
+}
+
 function frise(p) {
-  return `<ol class="frise" aria-label="Étapes du clip">${p.steps.map((s) => `<li class="${s.state}"${s.state === "current" ? ' aria-current="step"' : ""}>
+  return `<ol class="frise" aria-label="Étapes du clip">${friseSteps(p).map((s) => `<li class="${s.state}"${s.state === "current" ? ' aria-current="step"' : ""}>
       <span class="dot">${s.state === "done" ? "✓" : ""}</span><span class="lab">${esc(s.label)}</span></li>`).join("")}</ol>`;
 }
 
-function nextBox(p) {
+/* actions de la carte « Prochaine étape » : un href « #action:xxx » appelle le serveur au lieu de changer de page.
+   Une action inconnue n'a pas de bouton : un bouton mort n'aide personne. */
+const NEXT_ACTIONS = {
+  "relancer-agent": { path: (slug) => `/api/clips/${encodeURIComponent(slug)}/agents/relancer`, busy: "Relance…", done: "L'agent est relancé" },
+};
+
+function nextButton(n, slug) {
+  const href = n.href || "";
+  if (href.startsWith("#action:")) {
+    const key = href.slice(8);
+    if (!NEXT_ACTIONS[key] || !slug) return "";
+    return `<button type="button" class="btn ${n.wait ? "" : "go"} big" data-nextaction="${esc(key)}" data-slug="${esc(slug)}">${esc(n.button)}</button>`;
+  }
+  if (!href || !n.button) return "";
+  return `<a class="btn ${n.wait ? "" : "go"} big" href="${esc(href)}">${esc(n.button)}</a>`;
+}
+
+function nextBox(p, slug) {
   const n = p.next;
-  return `<div class="nextbox ${n.wait ? "wait" : ""}"><span class="k">Prochaine étape</span>
+  return `<div class="nextbox ${n.wait ? "wait" : ""} ${n.step === "agent_echec" ? "failed" : ""}" data-nextbox><span class="k">Prochaine étape</span>
       <b class="t">${esc(n.title)}</b><p class="hint">${esc(n.text)}</p>
       ${n.extra ? `<p class="hint">${esc(n.extra)}</p>` : ""}
-      <a class="btn ${n.wait ? "" : "go"} big" href="${esc(n.href)}">${esc(n.button)}</a></div>`;
+      ${nextButton(n, slug)}</div>`;
 }
+
+/* redessine la carte après une action, avec la prochaine étape renvoyée par le serveur ou relue sur le clip */
+function setNextBox(box, slug, next) {
+  const tmp = document.createElement("div");
+  tmp.innerHTML = nextBox({ next }, slug);
+  box.replaceWith(tmp.firstElementChild);
+}
+
+async function refreshNextBox(slug) {
+  const boxes = [...document.querySelectorAll("[data-nextbox]")];
+  if (!boxes.length) return;
+  try {
+    const clip = await api(`/api/clips/${encodeURIComponent(slug)}`);
+    if (clip.progress && clip.progress.next) boxes.forEach((b) => setNextBox(b, slug, clip.progress.next));
+    if (state.clip && state.clip.slug === slug) { state.clip = clip; state.clipJson = JSON.stringify(clip); }
+  } catch (e) { /* la carte se mettra à jour au prochain tour */ }
+}
+
+document.addEventListener("click", async (ev) => {
+  const t = ev.target.closest("[data-nextaction]");
+  if (!t) return;
+  const act = NEXT_ACTIONS[t.dataset.nextaction];
+  if (!act) return;
+  const lab = t.textContent, box = t.closest("[data-nextbox]");
+  t.disabled = true; t.textContent = act.busy;
+  try {
+    const r = await api(act.path(t.dataset.slug), { method: "POST" });
+    toast(act.done);
+    if (r && r.next && box) setNextBox(box, t.dataset.slug, r.next);
+    else refreshNextBox(t.dataset.slug);
+  } catch (e) { t.disabled = false; t.textContent = lab; toast(e.message, "err"); }
+});
 
 function clipBigCard(c) {
   const [stLabel, stCls] = clipStatus(c);
@@ -683,7 +745,7 @@ function clipBigCard(c) {
       <div class="body">
         <div class="row"><h2><a href="${href}">${esc(c.title)}</a></h2>${pill(stLabel, stCls)}</div>
         ${frise(c.progress)}
-        ${nextBox(c.progress)}
+        ${nextBox(c.progress, c.slug)}
         <details class="fold"><summary>Détails du clip</summary>
           ${c.pitch ? `<p class="pitch">${esc(c.pitch)}</p>` : ""}
           <p class="hint">${plural(c.shots, "plan")} · ${esc(c.aspect_ratio)} · <span class="mono">${money(c.cost_usd)}${c.budget_usd ? ` sur ${money(c.budget_usd)}` : ""}</span></p>
@@ -816,12 +878,12 @@ function renderClip() {
       <div class="meta"><span>${clip.shots.length} plans · ${clip.blocks.length} blocs</span>
         <span>${esc(clip.aspect_ratio)}</span>${casting ? `<span>${casting}</span>` : ""}
         <span class="mono">${money(clip.cost_usd)}${clip.budget_usd ? ` / ${clip.budget_usd.toFixed(0)} $` : ""}</span>
-        <a href="${base}/plans" class="tab-archive ${state.tab === "plans" ? "on" : ""}">Archive (ancien parcours)</a></div>
+        <a href="${base}/plans" class="tab-archive ${state.tab === "plans" ? "on" : ""}">Plans et visuels</a></div>
     </div>
-    ${clip.progress ? `<section class="clipprog">${frise(clip.progress)}${nextBox(clip.progress)}</section>` : ""}
+    ${clip.progress ? `<section class="clipprog">${frise(clip.progress)}${nextBox(clip.progress, clip.slug)}</section>` : ""}
     <nav class="tabs">${tabs.map(([k, l, extra]) => `<a href="${base}/${k}" class="${state.tab === k ? "on" : ""}">${l}${extra}</a>`).join("")}
 </nav>`;
-  if (state.tab === "plans") html += `<div class="agentbar">Archive : l'ancien parcours plan par plan. Le tournage actuel se fait dans l'onglet <a href="${base}/tournage">Tournage</a>.</div>`;
+  if (state.tab === "plans") html += `<div class="agentbar">Plans et visuels : c'est ici que tu valides les visuels de chaque plan, un plan à la fois. Le tournage se fait dans l'onglet <a href="${base}/tournage">Tournage</a>.</div>`;
   if (clip.agent_running) {
     html += `<div class="agentbar">${led("work")}Un agent travaille sur ce clip en ce moment. La page se met à jour toute seule.</div>`;
   }
@@ -2337,11 +2399,12 @@ function renderDecoupageTab(clip) {
   if (clip.stage === "decoupage_review") {
     const nBlocks = state.editor.length, nLive = state.editor.filter((b) => b.validated).length;
     head = `<div class="actionbox" style="margin-bottom:16px"><h3>Découpage : valide bloc par bloc</h3>
-      <p class="hint">Ouvre un bloc, relis et valide chacun de ses plans (« Valider ce plan »), puis touche <b>« Valider et lancer ce bloc »</b>.
-        Ses plans partent en production sans attendre les autres blocs. ${nLive ? `<b>${nLive} / ${nBlocks}</b> blocs déjà lancés.` : ""}</p>
+      <p class="hint">Ouvre un bloc, relis et valide chacun de ses plans avec le bouton « Valider ce plan », puis touche <b>« Valider et lancer ce bloc »</b>.
+        Tant qu'un plan n'est pas validé, le bouton du bloc reste grisé et dit combien de plans restent. Les plans du bloc partent alors en production sans attendre les autres blocs. ${nLive ? `<b>${nLive} / ${nBlocks}</b> blocs déjà lancés.` : ""}</p>
       ${clip.script_notes ? `<details class="fold"><summary>Notes de relecture du scénariste</summary><div><pre class="text">${esc(clip.script_notes)}</pre></div></details>` : ""}
       <div class="row"><button class="btn ghost" data-cut="open">Demander des changements sur tout le découpage</button>
         <button class="btn small ghost" data-cut="approve" title="Lance tous les blocs d'un coup, sans validation plan par plan">Tout lancer d'un coup</button></div>
+      <p class="hint">« Tout lancer d'un coup » valide tous les blocs sans relire les plans un par un. Les visuels de chaque plan se valident ensuite dans l'onglet « Plans et visuels ».</p>
       <div class="feedback stack" id="fb-cut" hidden>
         <textarea placeholder="Ex. : fusionner les plans 4 et 5, le refrain commence sur un plan large…"></textarea>
         <div class="row"><button class="btn go" data-cut="change">Envoyer au scénariste</button></div></div>
@@ -2444,14 +2507,15 @@ function renderDecoupageTab(clip) {
         ${(() => { const nb = b.shots.filter((x) => badRefs(x).length).length;
           return nb ? `<span class="pill bad">⚠ ${nb} plan${nb > 1 ? "s" : ""} avec @ introuvable</span>` : ""; })()}
         ${b.validated && !b.refs_checked ? `<span class="pill work" title="Le scénariste relie chaque plan à ses références (personnages, tenues, décors, objets) avant les visuels">Références en vérification</span>` : ""}
-        ${b.validated ? `<a class="pill done golive" href="#/clip/${encodeURIComponent(clip.slug)}/plans" data-goblock="${b.id}" title="Ouvrir ce bloc dans l'onglet Plans">En production · voir les plans →</a>`
+        ${b.validated ? `<a class="pill done golive" href="#/clip/${encodeURIComponent(clip.slug)}/plans" data-goblock="${b.id}" title="Ouvrir ce bloc dans l'onglet Plans et visuels">En production · voir les plans →</a>`
           : b.id && b.shots.length ? (() => { const left = b.shots.filter((x) => !x.cut_ok).length;
               return `<button class="btn small ${left ? "ghost" : "ok"} blockgo" data-validateblock="${b.id}" ${left ? "disabled" : ""}
-                title="${left ? "Valide d'abord chaque plan du bloc" : "Ses plans partent en production"}">${left ? `Valider ce bloc · ${left} plan${left > 1 ? "s" : ""} à valider` : "Valider et lancer ce bloc"}</button>`; })() : ""}
+                title="${left ? "Valide d'abord chaque plan du bloc" : "Ses plans partent en production"}">${left ? `Valider ce bloc · ${left} plan${left > 1 ? "s" : ""} à valider` : "Valider et lancer ce bloc"}</button>
+                ${left ? `<span class="blockwhy">Il reste ${left} plan${left > 1 ? "s" : ""} à valider avec « Valider ce plan » avant de lancer ce bloc.</span>` : ""}`; })() : ""}
       </div>
       <div class="dblock-body">
         ${b.validated ? `<p class="hint" style="margin:10px 0">Bloc validé : ses plans sont en production, suis-les dans l'onglet
-            <a href="#/clip/${encodeURIComponent(clip.slug)}/plans">Plans</a>. Il ne se modifie plus ici.</p>`
+            <a href="#/clip/${encodeURIComponent(clip.slug)}/plans">Plans et visuels</a>. Il ne se modifie plus ici.</p>`
           : ""}
         <details class="fold dblock-set"><summary>Nom, intention et lumière du bloc</summary><div class="stack" style="gap:8px">
           <label class="field"><span>Nom</span><input type="text" value="${esc(b.name)}" data-bf="${bi}:name" placeholder="Nom du bloc (couplet 1…)"></label>
@@ -2497,6 +2561,8 @@ function refreshDecCounts(bi) {
     if (btn.classList.contains("blockgo")) {
       btn.textContent = all_ok ? "Valider et lancer ce bloc" : `Valider ce bloc · ${left} plan${left > 1 ? "s" : ""} à valider`;
       btn.classList.toggle("ok", all_ok); btn.classList.toggle("ghost", !all_ok);
+      const why = btn.parentElement && btn.parentElement.querySelector(".blockwhy");
+      if (why) { why.hidden = all_ok; why.textContent = `Il reste ${left} plan${left > 1 ? "s" : ""} à valider avec « Valider ce plan » avant de lancer ce bloc.`; }
     }
   });
   const all = state.editor.flatMap((x) => x.shots);
@@ -2694,7 +2760,7 @@ function renderDossier(clip) {
       </div>
       <div class="panel stack">
         <div class="panel-head"><h2>Budget de génération</h2></div>
-        <p class="hint">Le plafond de dépense chez les fournisseurs (fal.ai) pour ce clip. Avant chaque génération,
+        <p class="hint">Le plafond de dépense pour ce clip : images, vidéos et prises accordées. Avant chaque génération,
           la machine vérifie qu'elle ne le dépasse pas ; sinon elle s'arrête et te prévient. Tu peux le relever à tout moment.</p>
         <div class="progress"><i style="width:${clip.budget_usd ? Math.min(100, (100 * spent) / clip.budget_usd) : 0}%"></i></div>
         <p class="mono">${money(spent)} dépensés${clip.budget_usd ? ` sur ${clip.budget_usd.toFixed(0)} $` : ""}</p>
@@ -3302,7 +3368,7 @@ async function showNewClip() {
               <span class="shape" style="width:${w}px;height:${h}px"></span><b>${n} ${v}</b><span>${u}</span></button>`).join("")}</div>
             <input type="hidden" name="aspect" value="16:9"></div>
           <div class="stack"><b>Budget de génération</b>
-            <span class="hint">Plafond de dépense chez les fournisseurs (fal.ai) pour ce clip. La machine s'arrête et te prévient avant de le dépasser. Modifiable à tout moment.</span>
+            <span class="hint">Plafond de dépense pour ce clip : images, vidéos et prises accordées. La machine s'arrête et te prévient avant de le dépasser. Modifiable à tout moment.</span>
             <div class="row"><input type="number" name="budget" min="1" step="1" value="80" style="max-width:140px"> <span>$</span></div></div>
         </div>
       </div>
@@ -3344,7 +3410,14 @@ async function showNewClip() {
     try {
       const r = await upload("/api/clips", fd, (p) => { bar.firstElementChild.style.width = `${Math.round(p * 100)}%`; });
       toast("Clip créé");
-      location.hash = `#/clip/${encodeURIComponent(r.slug)}/decoupage`;
+      // G6 : là où la carte « Prochaine étape » mène ; à défaut, l'onglet où l'on dépose le brief
+      let dest = `#/clip/${encodeURIComponent(r.slug)}/dossier`;
+      try {
+        const c = await api(`/api/clips/${encodeURIComponent(r.slug)}`);
+        const h = c.progress && c.progress.next && c.progress.next.href;
+        if (h && h.startsWith("#/clip/")) dest = h;
+      } catch (e) { /* on reste sur Notes et morceau */ }
+      location.hash = dest;
     } catch (e) {
       btn.disabled = false;
       document.getElementById("up-msg").textContent = "";
@@ -4245,7 +4318,7 @@ async function loadDecors(clip, keep = false) {
         </div>
         <div class="elstep ${inspi.length || (e.brief || "").trim() || drafts.length ? "ok" : ""}">
           <div class="elstep-h"><span class="num">1</span><b>Tes images et ton instruction</b>
-            <span class="hint">Des images trouvées ou faites ailleurs, et ce que tu veux. Elles servent à créer le brouillon. Si une image est déjà la bonne, touche « Utiliser telle quelle » : elle sert directement de référence, sans brouillon ni HD.</span></div>
+            <span class="hint">Des images trouvées ou faites ailleurs, et ce que tu veux. Elles servent à créer le brouillon. Si une image est déjà la bonne, touche « Utiliser cette image telle quelle » : elle sert directement de référence, sans brouillon ni HD.</span></div>
           ${inspi.length ? elGrid(inspi, "inspi") : ""}
           ${dropZone(`el:${e.id}:inspi`, inspi.length ? "Ajouter des images" : "Déposer des images", "png, jpg ou webp, 4 au plus", "image/*", true)}
           <label class="field"><span>Ton instruction</span>
@@ -4544,7 +4617,7 @@ function elGrid(list, mode) {
         ${i.status === "failed" ? `<button class="btn small ghost" data-elpick="${i.id}:reject">Retirer</button>` : ""}
         ${mode === "choose" && i.status === "proposed" ? `<div class="row" style="gap:6px"><button class="btn small ok" data-elpick="${i.id}:keep">Garder</button>
           <button class="btn small" data-elpick="${i.id}:reject">Écarter</button></div>` : ""}
-        ${(i.role === "inspi" || (i.role === "draft" && mode !== "choose")) && i.path && i.status !== "generating" ? `<button class="btn small ok" data-elpick="${i.id}:use" title="L'image est déjà la bonne : elle sert de référence aux plans, sans brouillon ni HD à générer">Utiliser telle quelle</button>` : ""}
+        ${(i.role === "inspi" || (i.role === "draft" && mode !== "choose")) && i.path && i.status !== "generating" ? `<button class="btn small ok" data-elpick="${i.id}:use" title="L'image est déjà la bonne : elle sert de référence aux plans, sans brouillon ni HD à générer">Utiliser cette image telle quelle</button>` : ""}
         ${mode !== "choose" ? `<button class="btn small ghost" data-elpick="${i.id}:reject">Retirer</button>` : ""}</div></div>`).join("")}</div>`;
 }
 
