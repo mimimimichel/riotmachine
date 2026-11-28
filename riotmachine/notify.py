@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 import httpx
@@ -47,5 +48,14 @@ def send_once(conn: sqlite3.Connection, key: str, text: str) -> bool:
     return True
 
 
+def regie_base() -> str:
+    """Adresse de la régie dans les liens : RIOT_REGIE_URL (adresse publique ou du réseau privé) si elle est réglée,
+    sinon l'adresse locale sur le port réel de la régie (RIOT_REGIE_PORT), sans port codé en dur."""
+    s = get_settings()
+    if os.environ.get("RIOT_REGIE_URL"):
+        return s.regie_url
+    return f"http://localhost:{s.regie_port}"
+
+
 def regie_link(path: str = "") -> str:
-    return f"{get_settings().regie_url}/{path.lstrip('/')}"
+    return f"{regie_base()}/{path.lstrip('/')}"
