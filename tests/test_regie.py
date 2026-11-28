@@ -96,8 +96,10 @@ def test_r_t4_conso_page(studio):
     from riotmachine.regie.app import app
     cli.main(["init"])
     client = TestClient(app)
+    assert client.get("/api/conso").json()["mode"] == "auto"
+    # les anciennes clés de plafond sont ignorées sans erreur
     r = client.post("/api/conso/settings", json={"mode": "accord", "day_cap_usd": 2, "run_cap_usd": 0.5})
-    assert r.json() == {"mode": "accord", "day_cap_usd": 2.0, "run_cap_usd": 0.5}
+    assert r.status_code == 200 and r.json() == {"mode": "accord"}
     assert client.post("/api/conso/settings", json={"mode": "n'importe"}).status_code == 400
     conn = db.connect()
     agents.request(conn, "demo", "/prod demo", ["plans à préparer"], "f1")

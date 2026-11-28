@@ -5,11 +5,19 @@
       "Bash(ffmpeg *)",
       "Bash(ffprobe *)",
       "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(head *)",
+      "Bash(tail *)",
+      "Bash(wc *)",
+      "Bash(jq *)",
+      "Bash(pwd)",
+      "Bash(date *)",
+      "Bash(echo *)",
+      "Bash(mkdir *)",
       "Read",
       "Glob",
       "Grep",
-      "Edit(studio/**)",
-      "Write(studio/**)"
+      "Edit(studio/**)"
     ],
     "deny": [
       "Bash(riot decide *)",
@@ -23,7 +31,6 @@
       "Bash(git push *)",
       "Read(.env)",
       "Edit(config/**)",
-      "Write(config/**)",
       "Bash(riot gen draft *)",
       "Bash(riot gen final *)",
       "Bash(riot gen lipsync *)"

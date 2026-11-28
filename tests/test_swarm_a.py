@@ -20,48 +20,29 @@ def _queue(conn, key="k", est=None, status="approved", reasons=("raison",)):
     return cur.lastrowid
 
 
-# 1 et 2 : plafond du jour ------------------------------------------------------------
+# 1 et 2 : plus de plafond du jour ---------------------------------------------------------
 
-def test_day_cap_counts_approved_not_launched_and_unknown_cost(studio, monkeypatch, tmp_path):
-    record = _fake_claude(tmp_path, monkeypatch)
-    cli.main(["init"])
-    conn = db.connect()
-    agents.put(conn, "claude_day_cap_usd", 1.5)
-    agents.put(conn, "claude_run_cap_usd", 1.0)
-    # un passage tué, sans coût relevé : compte le plafond du passage
-    conn.execute("INSERT INTO agent_runs (clip_slug, reason, started_at, ended_at, exit_code, command_kind) "
-                 "VALUES ('x','r',?,?,-15,'/prod')", (db.now(), db.now()))
-    assert agents.spent_today(conn) == 1.0
-    qid = _queue(conn, "a", est=0.4)
-    _queue(conn, "b", est=None)           # accordée non lancée : compte le plafond du passage
-    assert agents.approved_not_launched(conn, exclude_id=qid) == 1.0
-    assert agents.committed_today(conn) == 2.4
-    # lancement refusé : la demande repasse en attente avec la raison lisible
-    assert agents.launch_approved(conn) == []
-    r = conn.execute("SELECT * FROM agent_queue WHERE id=?", (qid,)).fetchone()
-    assert r["status"] == "pending" and "Plafond du jour" in r["reasons"] and "$" in r["reasons"]
-    assert not record.exists()
-
-
-def test_launch_within_cap_still_works(studio, monkeypatch, tmp_path):
+def test_no_day_cap_a_queued_request_launches(studio, monkeypatch, tmp_path):
     _fake_claude(tmp_path, monkeypatch)
     cli.main(["init"])
     conn = db.connect()
-    _queue(conn, "ok", est=0.5)
+    # des passages déjà très coûteux aujourd'hui ne bloquent rien
+    conn.execute("INSERT INTO agent_runs (clip_slug, reason, started_at, ended_at, exit_code, command_kind, cost_usd) "
+                 "VALUES ('x','r',?,?,0,'/prod',99)", (db.now(), db.now()))
+    _queue(conn, "ok", est=50.0)
     assert agents.launch_approved(conn) == ["ok"]
     _wait_done(conn)
+    assert not hasattr(agents, "committed_today") and not hasattr(agents, "CAP_REASON")
 
 
-# 3 : pas de relance après arrêt au plafond ---------------------------------------------
+# 3 : un échec identique ne se relance pas en boucle ---------------------------------------
 
-def test_no_relaunch_after_max_budget_stop(studio, monkeypatch, tmp_path):
+def test_failed_same_situation_waits_for_backoff(studio, monkeypatch, tmp_path):
     cli.main(["init"])
     conn = db.connect()
-    log = tmp_path / "log.txt"
-    log.write_text(json.dumps({"type": "result", "subtype": "error_max_budget_usd", "total_cost_usd": 1.0}) + "\n")
-    conn.execute("INSERT INTO agent_runs (clip_slug, reason, fingerprint, log_path, started_at, ended_at, exit_code, cost_usd) "
-                 "VALUES ('c','r','fp',?,?,?,1,1.0)", (str(log), db.now(), "2000-01-01T00:00:00Z"))
-    assert agents._worth_asking(conn, "c", "fp", True) is False
+    conn.execute("INSERT INTO agent_runs (clip_slug, reason, fingerprint, log_path, started_at, ended_at, exit_code) "
+                 "VALUES ('c','r','fp',NULL,?,?,1)", (db.now(), db.now()))
+    assert agents._worth_asking(conn, "c", "fp", True) is False      # échec tout frais : on attend le délai
     assert agents._worth_asking(conn, "c", "autre", True) is True    # la situation a changé : nouvelle demande
 
 
@@ -70,12 +51,12 @@ def test_no_relaunch_after_max_budget_stop(studio, monkeypatch, tmp_path):
 def test_default_model_is_sonnet_and_env_overrides(studio, monkeypatch):
     monkeypatch.delenv("RIOT_CLAUDE_MODEL", raising=False)
     settings.reset_caches()
-    cmd = agents.build_cmd("/prod x", 1.0)
+    cmd = agents.build_cmd("/prod x")
     assert cmd[cmd.index("--model") + 1] == "claude-sonnet-5-5"
     assert "Agent" in cmd[cmd.index("--allowedTools") + 1]     # le skill /prod délègue par l'outil Agent
     monkeypatch.setenv("RIOT_CLAUDE_MODEL", "claude-opus-5-5")
     settings.reset_caches()
-    cmd = agents.build_cmd("/prod x", 1.0)
+    cmd = agents.build_cmd("/prod x")
     assert cmd[cmd.index("--model") + 1] == "claude-opus-5-5"
     settings.reset_caches()
 

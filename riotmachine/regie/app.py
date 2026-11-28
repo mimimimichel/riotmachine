@@ -371,9 +371,9 @@ def conso() -> dict[str, Any]:
 
 
 class ConsoSettings(BaseModel):
+    """Seul le mode se règle. Les anciennes clés de plafond (day_cap_usd, run_cap_usd) sont ignorées."""
+    model_config = {"extra": "ignore"}
     mode: str | None = None
-    day_cap_usd: float | None = None
-    run_cap_usd: float | None = None
 
 
 @app.post("/api/conso/settings")
@@ -382,10 +382,6 @@ def conso_settings(body: ConsoSettings) -> dict[str, Any]:
     try:
         if body.mode is not None:
             agents_mod.put(conn, "agent_mode", body.mode, by="michael")
-        if body.day_cap_usd is not None:
-            agents_mod.put(conn, "claude_day_cap_usd", body.day_cap_usd, by="michael")
-        if body.run_cap_usd is not None:
-            agents_mod.put(conn, "claude_run_cap_usd", body.run_cap_usd, by="michael")
     except ValueError as exc:
         raise _error(exc)
     return agents_mod.config(conn)
