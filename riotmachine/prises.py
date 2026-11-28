@@ -152,18 +152,69 @@ def _is_refusal(msg: str) -> bool:
     return bool(_REFUSAL_RE.search(msg or ""))
 
 
+MAX_REF_FALLBACKS = 3     # replis de référence par prise (anti-boucle, R-H7)
+
+
+def _fallbacks_done(conn: sqlite3.Connection, take_id: int) -> int:
+    return conn.execute("SELECT COUNT(*) FROM changes WHERE table_name='takes' AND row_id=? AND field='repli_reference'",
+                        (str(take_id),)).fetchone()[0]
+
+
+def _input_refusal(conn: sqlite3.Connection, t: dict, o: dict, refs: list[str], msg: str) -> None:
+    """R-H7 : le fournisseur refuse une image de référence à l'entrée, sans rien facturer. La référence suspecte (la moins
+    prioritaire parmi celles qu'il n'a jamais acceptées) est marquée refusée pour lui, et la même prise, déjà accordée,
+    repart avec la référence suivante par priorité. Aucune nouvelle dépense : c'est la même prise, au même montant.
+    Une image d'inspiration ne part jamais. Plus aucune référence utilisable, ou trop de replis : la prise est bloquée."""
+    provider = t.get("provider") or o["provider"]
+    sent = [r for r in refs if "/inspiration/" not in r]
+    untested = [r for r in sent if tournage.ref_status(conn, r, provider) not in ("accepted",)]
+    suspect = (untested or sent or [None])[-1]
+    if suspect is not None:
+        tournage.set_ref_status(conn, suspect, provider, "refused_in", f"refusée à l'entrée, prise {t['id']}")
+    left = [r for r in sent if r != suspect]
+    nxt: str | None = None
+    if suspect is not None and _fallbacks_done(conn, t["id"]) < MAX_REF_FALLBACKS and t.get("sequence_id"):
+        try:
+            seq = tournage.seq_row(conn, t["sequence_id"])
+            ids = {r[0] for r in conn.execute("SELECT shot_id FROM take_shots WHERE take_id=?", (t["id"],))}
+            shots = [x for x in tournage.seq_shots(conn, t["sequence_id"]) if x["id"] in ids]
+            cands = tournage.ref_candidates(conn, seq, shots, provider)
+        except Exception:      # noqa: BLE001 - sans candidates, on retombe sur les références restantes
+            cands = []
+        nxt = next((c["path"] for c in cands if c["path"] not in sent and "/inspiration/" not in c["path"]
+                    and c["status"] not in ("refused_in", "refused_out")), None)
+    new_refs = left + ([nxt] if nxt else [])
+    if suspect is not None and new_refs and _fallbacks_done(conn, t["id"]) < MAX_REF_FALLBACKS:
+        with db.tx(conn):
+            conn.execute("INSERT INTO changes (table_name, row_id, field, old, new, author, reason, created_at) "
+                         "VALUES ('takes', ?, 'repli_reference', ?, ?, ?, ?, ?)",
+                         (str(t["id"]), suspect, nxt, db.actor(), "référence refusée à l'entrée", db.now()))
+            conn.execute("UPDATE takes SET status='queued', refs=?, error=NULL, request_id=NULL, status_url=NULL, "
+                         "response_url=NULL, cost_usd=0, updated_at=? WHERE id=?",
+                         (json.dumps(new_refs), db.now(), t["id"]))
+        db.log_event(conn, t["clip_slug"], "shoot",
+                     f"Prise {t['id']} : {o['provider_label']} refuse une image de référence, la prise repart sans elle "
+                     "(rien n'est facturé, même montant accordé).")
+        return
+    if suspect is None:
+        why = f"{o['provider_label']} refuse l'image envoyée avec cette prise. Rien n'est facturé. Remplace-la dans le plan de tournage, puis relance."
+    elif _fallbacks_done(conn, t["id"]) >= MAX_REF_FALLBACKS:
+        why = (f"{o['provider_label']} a refusé les images de référence {MAX_REF_FALLBACKS + 1} fois de suite. Rien n'est "
+               "facturé. Dans le plan de tournage, remplace les références ou tourne ce plan sans elles, puis relance.")
+    else:
+        why = (f"{o['provider_label']} refuse les images de référence de cette prise et il n'en reste aucune d'utilisable. "
+               "Rien n'est facturé. Ajoute ou remplace une référence dans le plan de tournage, puis relance.")
+    conn.execute("UPDATE takes SET status='blocked', cost_usd=0, error=?, updated_at=? WHERE id=?", (why, db.now(), t["id"]))
+    _notify(conn, t, "refusée à l'entrée, plus aucune référence utilisable, rien n'est facturé")
+
+
 def _refused_or_failed(conn: sqlite3.Connection, t: dict, msg: str, at_input: bool = False) -> None:
     o = cat.offer(t["offer_key"])
     refusal = _is_refusal(msg)
     if refusal and not o["refusals_billed"]:
         refs = json.loads(t["refs"] or "[]")
         if at_input or "input image" in msg.lower():
-            # refus à l'entrée : une des références ne passe pas. On ne sait pas laquelle : Michael tranche.
-            conn.execute("UPDATE takes SET status='blocked', cost_usd=0, error=?, updated_at=? WHERE id=?",
-                         (f"{o['provider_label']} refuse une des images de référence ({len(refs)} envoyées). "
-                          "Rien n'est facturé. Dans le plan de tournage, décoche une référence ou remplace-la, puis relance.",
-                          db.now(), t["id"]))
-            _notify(conn, t, "refusée à l'entrée (une référence ne passe pas), rien n'est facturé")
+            _input_refusal(conn, t, o, refs, msg)
             return
         if t["retries"] < MAX_FREE_RETRIES:
             # vidéo filtrée en sortie, non facturée : relance automatique, au plus deux fois

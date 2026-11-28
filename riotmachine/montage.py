@@ -101,22 +101,47 @@ def build(conn: sqlite3.Connection, slug: str, block_nums: list[int] | None = No
     return info
 
 
+_lock = threading.Lock()
+_redo: dict[str, list[int] | None] = {}      # montages à refaire dès que celui en cours est fini (un seul par clip)
+
+
 def start(slug: str, block_nums: list[int] | None = None) -> dict:
-    """Lance le montage en tâche de fond (R-T8). Un seul à la fois par clip."""
-    if slug in _running:
-        return {"running": True}
-    _running.add(slug)
-    _status[slug] = {"running": True}
+    """Lance le montage en tâche de fond (R-T8). Un seul à la fois par clip.
+
+    Une décision qui arrive pendant un montage ne le double pas : le montage en cours est marqué « à refaire »
+    et repart une seule fois à sa fin, avec toutes les décisions prises entre-temps (G4)."""
+    with _lock:
+        if slug in _running:
+            _redo[slug] = block_nums
+            _status[slug] = {**_status.get(slug, {}), "running": True, "stale": True}
+            return {"running": True, "stale": True}
+        _running.add(slug)
+        _status[slug] = {"running": True}
 
     def work() -> None:
         conn = db.connect()
+        nums = block_nums
         try:
-            _status[slug] = {"running": False, **build(conn, slug, block_nums)}
-        except Exception as exc:
-            _status[slug] = {"running": False, "error": str(exc)[:500]}
-            db.log_event(conn, slug, "error", f"Montage impossible : {exc}")
+            while True:
+                try:
+                    res = {"running": False, **build(conn, slug, nums)}
+                except Exception as exc:
+                    res = {"running": False, "error": str(exc)[:500]}
+                    db.log_event(conn, slug, "error", f"Montage impossible : {exc}")
+                with _lock:
+                    if slug in _redo:
+                        nums = _redo.pop(slug)
+                        _status[slug] = {**res, "running": True, "stale": True}
+                        continue
+                    _status[slug] = res
+                    _running.discard(slug)
+                    return
+        except BaseException:
+            with _lock:
+                _running.discard(slug)
+                _redo.pop(slug, None)
+            raise
         finally:
-            _running.discard(slug)
             conn.close()
     threading.Thread(target=work, daemon=True).start()
     return {"running": True}
