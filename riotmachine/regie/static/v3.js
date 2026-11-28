@@ -85,7 +85,7 @@ async function showConso() {
 const FORM_LABEL = { single: "un plan", multi: "plans groupés", continuous: "prise continue" };
 const REF_STATUS = { accepted: ["acceptée", "done"], untested: ["pas encore vérifiée", "wait"], refused_in: ["refusée à l'entrée", "failed"],
   refused_out: ["vidéo refusée en sortie", "failed"] };
-const usd = (n) => `${(n || 0).toFixed(2).replace(".", ",")} $`;
+function usd(n) { return money(n); }   // un seul format des montants : celui de app.js (« 1,92 $ »)
 const secs = (n) => `${(+n).toFixed(1).replace(".", ",")} s`;
 const num1 = (n) => { const x = Math.round(+n * 10) / 10; return String(x).replace(".", ","); };
 const frList = (a) => a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} et ${a[a.length - 1]}`;
@@ -350,7 +350,7 @@ async function renderSequence(box, clip, id) {
         <div class="row"><h2>${s.num}. </h2><input type="text" id="s-name" value="${esc(s.name)}" style="flex:1;font-size:1.1em"></div>
         <p class="hint">${shootable.length} plan${shootable.length > 1 ? "s" : ""} à tourner</p>
         <label class="stack">Fiche de la séquence : lieu, heure, lumière, palette, figurants. Elle est injectée mot pour mot dans chaque prise.
-          <textarea id="s-fiche" rows="3" placeholder="Ex. Morning, low warm autumn sun, long soft shadows, courtyard of an old limestone house…">${esc(s.fiche || "")}</textarea></label>
+          <textarea id="s-fiche" rows="3" placeholder="Ex. Matin, soleil bas et chaud d'automne, ombres longues et douces, cour d'une vieille maison en pierre…">${esc(s.fiche || "")}</textarea></label>
         <div class="row"><button class="btn small" id="s-save">Enregistrer nom et fiche</button></div>
       </section>
       ${(v.gaps || []).map((g) => gapHtml(g, v, clip)).join("")}
@@ -469,7 +469,7 @@ async function renderDerush(box, clip, id) {
           <span class="hint mono" data-pos></span></div>
         <label>Début dans la prise <input type="range" data-tinr min="0" max="${Math.max(0, cur.take_duration - s.duration * cur.speed).toFixed(2)}" step="0.05" value="${cur.t_in}">
           <span class="mono" data-tinv>${secs(cur.t_in)}</span></label>
-        <label>Vitesse <input type="range" data-spr min="0.9" max="1.1" step="0.01" value="${cur.speed}"> <span class="mono" data-spv>${cur.speed}</span></label>
+        <label>Vitesse <input type="range" data-spr min="0.9" max="1.1" step="0.01" value="${cur.speed}"> <span class="mono" data-spv>${(+cur.speed).toFixed(2).replace(".", ",")}</span></label>
         <div class="row"><button class="btn small" data-savewin>Enregistrer ce réglage (gratuit)</button></div>
       </div>
       ${done.length > 1 ? `<div class="row">Prises : ${done.map((t) => `<button class="btn small ${t === cur ? "go" : ""}" data-pick="${s.id}:${t.take_id}">#${t.take_id}${t.kept ? " ✓" : ""}</button>`).join("")}</div>` : ""}
@@ -527,7 +527,7 @@ async function renderDerush(box, clip, id) {
     });
     pl.querySelector("[data-tinr]").addEventListener("input", (e) => { pl.querySelector("[data-tinv]").textContent = secs(+e.target.value); if (!playing) v.currentTime = +e.target.value; });
     pl.querySelector("[data-spr]").addEventListener("input", (e) => {
-      pl.querySelector("[data-spv]").textContent = (+e.target.value).toFixed(2);
+      pl.querySelector("[data-spv]").textContent = (+e.target.value).toFixed(2).replace(".", ",");
       pl.querySelector("[data-tinr]").max = Math.max(0, +pl.dataset.takedur - +pl.dataset.d * +e.target.value).toFixed(2);
     });
     pl.querySelector("[data-savewin]").addEventListener("click", () => post(pl.dataset.take, pl.dataset.shot, { action: "window", t_in: get().tin, speed: get().sp }, "Fenêtre enregistrée"));
