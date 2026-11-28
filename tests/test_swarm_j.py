@@ -140,6 +140,12 @@ def test_g3_choix_calcules_sur_toutes_les_offres_meme_apres_un_choix(stub):
     assert planner.dedupe_by_model(plans, keep="cher")[0]["offer"] == "cher"   # l'affichage du choix courant
 
 
+def test_g3_dedoublonnage_prefere_une_variante_qui_tourne(stub):
+    # simulation du 28/11 : une variante à 0 $ qui ne peut rien tourner (blocking) masquait la vraie offre
+    plans = [_plan("vertex", "Veo Fast", 0.96, "720p"), dict(_plan("runway", "Veo Fast", 0.0, "720p"), blocking=True)]
+    assert planner.dedupe_by_model(plans)[0]["offer"] == "vertex"
+
+
 # --- S4 : repli de référence refusée ---------------------------------------------------------
 
 @pytest.fixture

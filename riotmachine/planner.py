@@ -322,7 +322,7 @@ def dedupe_by_model(plans: list[dict], keep: str | None = None) -> list[dict]:
         groups.setdefault(p["offer_label"], []).append(p)
     out = []
     for members in groups.values():
-        members = sorted(members, key=lambda p: (p["offer"] != keep, not p.get("usable", False), cash_usd(p),
+        members = sorted(members, key=lambda p: (p["offer"] != keep, bool(p.get("blocking")), not p.get("usable", False), cash_usd(p),
                                                  p["total_usd"], p["offer"]))
         best = dict(members[0])
         best["variants"] = [{"offer": m["offer"], "provider": m.get("provider"), "usable": m.get("usable"),
