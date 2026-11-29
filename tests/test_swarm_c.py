@@ -80,7 +80,9 @@ def _spend(conn, label, shot_id, est=0.0, model="cloudflare:klein-9b", dedupe="d
     conn.commit()
 
 
-def test_depenses_dedoublonnees_titres_et_chiffres_nommes(studio):
+def test_depenses_dedoublonnees_titres_et_chiffres_nommes(studio, monkeypatch):
+    from riotmachine import production
+    monkeypatch.setattr(production, "free_without_accord", lambda: True)
     client, conn = _client(studio)
     _clip(conn)
     _spend(conn, "Plan 15 : visuel draft, 3 propositions (FLUX.2 klein 9B (Cloudflare), gratuit)", 15, dedupe="a")

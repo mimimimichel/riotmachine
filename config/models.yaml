@@ -102,6 +102,7 @@ qc:                           # contrôle automatique par un agent avant de te m
 approval:
   required: true              # toute génération d'image payante attend l'accord de Michael dans la régie
   auto_under_usd: 0           # en dessous de ce montant, pas de demande (0 = on demande toujours)
+  free_without_accord: false  # règle de Michael : même un brouillon gratuit attend son go
                               # les vidéos : accord donné à la validation du plan vidéo (coût affiché)
 
 image:

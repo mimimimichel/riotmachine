@@ -19,6 +19,8 @@ def shot(studio, monkeypatch):
     conn.execute("UPDATE blocks SET validated=1 WHERE clip_slug=?", ("libre",))
     sid = conn.execute("SELECT id FROM shots").fetchone()["id"]
     production.update_shot(conn, sid, image_prompt="x")
+    # ces tests portent sur le régime « brouillons gratuits sans accord », que Michael n'a pas activé
+    monkeypatch.setattr(production, "free_without_accord", lambda: True)
     monkeypatch.setattr(production, "BACKGROUND", False)   # importer la régie le met à True pour toute la suite
     monkeypatch.setattr(providers, "simulated", lambda provider="fal": False)
     monkeypatch.setattr(routing, "provider_has_key", lambda key: True)
@@ -180,3 +182,25 @@ def test_providers_cache_counts_and_sees_key_changes(studio, monkeypatch):
         assert len(calls) == n + 1
     finally:
         os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def test_par_defaut_un_brouillon_gratuit_attend_le_go(studio, monkeypatch):
+    """Règle de Michael : aucune génération, même gratuite, sans son go."""
+    cli.main(["init"])
+    conn = db.connect()
+    assert production.free_without_accord() is False
+    production.create_clip(conn, "Go", song=studio["song"], characters=["jj"])
+    production.import_shots(conn, "go", [{"t_start": 0, "t_end": 4, "description": "x", "characters": ["jj"]}])
+    conn.execute("UPDATE blocks SET validated=1 WHERE clip_slug=?", ("go",))
+    sid = conn.execute("SELECT id FROM shots").fetchone()["id"]
+    production.update_shot(conn, sid, image_prompt="x")
+    monkeypatch.setattr(production, "BACKGROUND", False)
+    monkeypatch.setattr(providers, "simulated", lambda provider="fal": False)
+    monkeypatch.setattr(routing, "provider_has_key", lambda key: True)
+    monkeypatch.setattr(production.routing, "provider_usable", lambda key: True)
+    launched = []
+    monkeypatch.setattr(production, "_launch_free_image", lambda *a, **k: launched.append(1) or {})
+    production.launch_image(conn, sid, model="cloudflare:klein-9b")
+    assert not launched
+    assert conn.execute("SELECT status FROM spend_requests").fetchone()["status"] == "pending"
+    assert production.grant_free_spends(conn) == 0

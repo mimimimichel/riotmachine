@@ -280,9 +280,20 @@ def _ensure_decided_by(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE spend_requests ADD COLUMN decided_by TEXT")
 
 
+def free_without_accord() -> bool:
+    """Règle de Michael : aucune génération, même gratuite, sans son go. Seul un réglage explicite
+    (approval.free_without_accord: true dans models.yaml) laisse partir les brouillons gratuits seuls."""
+    return bool((routing.models_cfg().get("approval") or {}).get("free_without_accord", False))
+
+
+ASK_FREE = "Brouillon gratuit : il attend ton go."
+
+
 def grant_free_spends(conn: sqlite3.Connection) -> int:
     """Une demande gratuite en attente (brouillon d'un fournisseur déclaré gratuit) n'a pas à attendre Michael :
     le code l'accorde (decided_by « code:gratuit ») et le worker la lance. Les demandes payantes restent en attente."""
+    if not free_without_accord():
+        return 0
     pend = [dict(r) for r in conn.execute("SELECT * FROM spend_requests WHERE status='pending'").fetchall()]
     ids, dups, seen = [], [], set()
     for r in pend:
@@ -508,7 +519,7 @@ def launch_character_asset(conn: sqlite3.Connection, slug: str, version: int, ki
         refs = character_refs(conn, slug, base_version, limit=int(mcfg.get("max_refs", 6)))
     if free_model:
         # fournisseur déclaré gratuit dans models.yaml : aucune facture possible, le brouillon part sans accord
-        wait = None if approved else _free_quota_wait(conn, free_model)
+        wait = None if approved else (_free_quota_wait(conn, free_model) or (None if free_without_accord() else ASK_FREE))
         if wait:
             return _wait_free_quota(conn, "character_asset",
                                     {"slug": slug, "version": version, "kind": kind, "label": label, "prompt": prompt,
@@ -2228,7 +2239,7 @@ def launch_image(conn: sqlite3.Connection, shot_id: int, force: bool = False, ap
     if free:
         n = variants_count(count, free=True)
         # fournisseur déclaré gratuit dans models.yaml : aucune facture possible, le brouillon part sans accord
-        wait = None if approved else _free_quota_wait(conn, model)
+        wait = None if approved else (_free_quota_wait(conn, model) or (None if free_without_accord() else ASK_FREE))
         if wait:
             return _wait_free_quota(conn, "image", {"shot_id": shot_id, "force": force, "count": n, "model": model},
                                     _hash(shot_id, shot["image_prompt"], model, n),

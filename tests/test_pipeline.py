@@ -586,7 +586,7 @@ def test_canon_pair_flow(studio, tmp_path, monkeypatch):
     monkeypatch.setattr(production.providers, "simulated", lambda provider="fal": False)
     import threading
     monkeypatch.setattr(threading, "Thread", lambda target, args, daemon: type("T", (), {"start": lambda self: target(*args)})())
-    r = production.launch_character_asset(conn, "rox", 1, "canon", "tete", "portrait")   # gratuit : part sans accord
+    r = production.launch_character_asset(conn, "rox", 1, "canon", "tete", "portrait", approved=True)   # gratuit, avec le go de Michael
     assert "spend_request" not in r and r["cost_usd"] == 0
     production.canon_waiting(conn, "rox", 1)
     a = conn.execute("SELECT * FROM character_assets WHERE id=?", (r["asset_id"],)).fetchone()

@@ -254,6 +254,7 @@ def test_c3_langue_de_whisper(monkeypatch):
 
 
 def test_c6_lien_de_notification(monkeypatch):
+    monkeypatch.setattr(settings, "_load_dotenv", lambda path: None)   # le .env réel ne doit pas fausser le test
     monkeypatch.delenv("RIOT_REGIE_URL", raising=False)
     monkeypatch.setenv("RIOT_REGIE_PORT", "9123")
     settings.reset_caches()
