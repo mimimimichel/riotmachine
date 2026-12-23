@@ -4,7 +4,7 @@ Ce document est la référence. Le code, les consignes des agents (`CLAUDE.md`,
 `.claude/agents/`) et la régie l'appliquent. Quand le process change, on modifie
 d'abord ce document, puis le reste.
 
-Dernière mise à jour : 22 octobre 2026.
+Dernière mise à jour : 28 novembre 2026.
 
 ## 1. Les rôles
 
@@ -210,6 +210,7 @@ Les fournisseurs, leurs clés et leurs modèles sont décrits dans
   dépasser le budget. Sinon elle s'arrête et prévient Michael.
 - Une alerte part à 80 % du budget.
 - Les validations du plan vidéo affichent le coût avant toute dépense vidéo.
+- Ce budget ne concerne que les générations (fournisseurs). Les agents Claude n'ont aucun plafond en dollars (abonnement Max) ; voir la section 10.
 
 ## 7. Les personnages
 
@@ -238,6 +239,7 @@ du clip a une fiche et une image de référence gardée par Michael (onglet Déc
 - Le visuel d'un plan part avec la référence de son décor, de ses objets et de ses
   figurants, et leurs fiches dans le prompt. Il attend que chacun ait une référence
   gardée. Commandes : `riot element list|add|set|link|gen|done`.
+  Les images de référence d'un élément passent par l'accord de Michael (payantes) ; les brouillons gratuits attendent aussi son go.
 
 ## 8. Ce qu'on a appris
 
@@ -310,3 +312,59 @@ Section à enrichir au fil des clips : une ligne par leçon, avec sa date.
   dents ») se décrit avec sa situation (« pendant le jeu, faux combat »).
 - Les images que Michael fait lui-même (feuille de personnage, angles) entrent dans
   le pack telles quelles, sans passage en HD.
+
+## 10. Règles de détail des agents (déplacées de CLAUDE.md)
+
+### Dépenses, agents et mémoire des personnages
+
+- Les agents Claude tournent dans l'abonnement Max : aucun plafond en dollars, aucun accord préalable pour les lancer. On garde le plafond de relances en nombre et le délai maximal d'un passage. Coût et durée sont montrés à titre d'information.
+- Une image payante (fal) attend l'accord de Michael : `riot gen image` et `riot character gen` renvoient `pending` avec le coût. C'est normal, l'agent ne relance pas et passe à autre chose. Les brouillons d'image gratuits (modèles `images_gratuites` de `config/models.yaml` : Cloudflare, Hugging Face) attendent aussi son go (`approval.free_without_accord: false`). Les crédits Google servent à la vidéo seulement, jamais à une image. Les vidéos sont accordées à la validation du plan vidéo.
+- Tout ce qui est réussi pour un personnage (tests concluants, vidéos d'essai, bonnes images) se range dans `studio/characters/<slug>/v<N>/essais/`, légendé dans `essais/legendes.json`. Les ratés que Michael écarte ne se gardent pas.
+- Un refus de génération pour budget du clip : l'agent s'arrête et fait `riot notify`. Jamais de `--force` sans l'accord explicite de Michael.
+
+### Prompt détaillé, modèle choisi, lumière de bloc
+
+- Un plan a trois textes : `script` (les mots de Michael, jamais écrits par un agent, `riot shot set --script` est refusé), `description` (version de production : ses mots puis les compléments du script-doctor ; `prod_outdated: 1` quand Michael a changé son texte depuis) et `detail` (prompt détaillé). Un bloc a de même `brief` (Michael) et `intention` (production). Le storyboard et le prompteur partent du `detail`. Un `detail` réécrit par Michael (`detail_edited: 1`) ne se modifie plus.
+- Michael peut choisir le modèle vidéo et le lip-sync d'un plan dans la régie (`route_reason` : « Choisi par Michael »). Le routeur ne le change pas.
+- Chaque bloc a un `look` (lumière et étalonnage communs). Le premier visuel validé d'un bloc part en référence des autres visuels du bloc.
+- Plus de simulation : un fournisseur sans clé refuse la génération. Si un plan échoue pour cette raison, prévenir Michael, ne pas contourner.
+- Chaque remarque (retour de Michael, refus du contrôleur, erreur machine, tri de l'orchestrateur) s'ajoute à l'`historique` du plan sans effacer les précédentes. Après `prompteur` ou `routeur`, le plan repasse par la validation du plan vidéo (`riot shot submit`).
+
+### Champs français dans les prompts anglais
+
+Quand une fiche (décor, objet, tenue, personnage) n'a qu'une description française, l'agent écrit une fois sa version anglaise dans le champ prévu ; la machine ne traduit jamais. Un plan dont l'action n'a pas de version anglaise reçoit `action_en` (écrit par le prompteur).
+
+### La CLI `riot` (aide-mémoire complet)
+
+```
+riot clip brief <clip>                # contexte compact (texte) : DA, casting, plans qui attendent un agent
+riot clip show <clip> [--full]        # état complet (JSON) : blocs, plans, fichiers, retours, needs_agent
+riot shot show <id>                   # un plan + ADN et références des personnages castés
+riot shot set <id> --detail ... --image-prompt ... --video-prompt ... --negative-prompt ... --framing ... --motion ...
+riot block look <clip> <num> "<lumière et étalonnage>"
+riot scenario show|propose <clip> [fichier.json]   # agent scénariste
+riot shots import <clip> <fichier.json>   # découpage en blocs ; chaque plan et bloc garde son id ; un champ absent est conservé
+riot shot restore <id>                # remet dans le découpage un plan retiré
+riot providers | riot rodage [--model <clé>] | riot model [<clé>]
+riot route <id> --apply [--model <clé>] [--why "<raison>"] [--tier …] [--keep-tier]
+riot shot submit <id>                 # présente le plan vidéo à Michael
+riot gen image <id>                   # visuel draft (les autres générations sont automatiques)
+riot qc pass|fail|frames <id> [--note ...]
+riot review list --clip <clip> | riot review handle <id> --route <route> --note ...
+riot shot retry <id>
+riot clip stage <clip> <étape>        # script | decoupage_review | production | done
+riot notify "<message>"
+riot cost <clip> | riot events --clip <clip>
+riot history shot|block|clip|character|version|element <id>
+riot character show <slug> | riot character gen <slug> ... | riot character pack-done <slug> --version N
+```
+
+### Où sont les choses
+
+- `studio/characters/<slug>/` : référentiel. `v<N>/` = une version (canon.*, adn.md, silhouette.md, turnaround/, fullbody/, expressions/, lighting/, details/), `looks/<look>/` = tenues et styles, `brief-v*.md` = briefs de casting.
+- `studio/clips/<clip>/` : `song/`, `dossier/` (chaque document a une version `.txt`), `script/` (paroles.md, notes.md, shots.json), `storyboard/` (draft et `-hd`), `drafts/`, `finals/`, `montage/`, `work/`.
+- `config/models.yaml` : modèles, prix, règles de routage, guides de prompt. `studio/groups/` : compositions de groupes.
+
+## 11. Faire évoluer la machine (pas la production)
+
+`docs/VISION.md` et `docs/REQUIREMENTS.md` font foi sur le produit (R-G1). Une fonctionnalité se code seulement si elle correspond à une exigence ; une idée nouvelle s'écrit d'abord dans `REQUIREMENTS.md`. Méthode (R-G5) : lot par lot, plan proposé à Michael avant de coder, puis pour chaque exigence un test nommé `test_r_<id>_…` dans `tests/test_requirements.py`, le code, une ligne dans `CHANGELOG.md`, la mise à jour de `PROCESS.md`, de `CLAUDE.md` et des consignes d'agents si le process change. `pytest` doit être vert avant chaque commit : le hook `deploy/hooks/pre-commit` le garantit (`bash deploy/install-hooks.sh` après un clone). Les messages de commit citent les identifiants d'exigence.

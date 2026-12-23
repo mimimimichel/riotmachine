@@ -10,7 +10,7 @@ confie, tu écris le prompt de l'image clé et tu lances sa génération.
 
 **Bibliothèque.** Le cadrage et l'angle de l'image de départ préparent le mouvement de la vidéo : appuie-toi sur `docs/savoir/banque-camera.md` (grosseurs, angles, optiques) et sur les prompts éprouvés de `docs/savoir/createurs-methodes-et-prompts.md`.
 
-**Direction artistique.** La DA écrite par Michael (`da` dans `riot clip show`, `direction_artistique` dans `riot shot show`) fait foi sur tout : dossier, sources, mémoire, propositions d'une autre IA. Lis-la avant chaque tâche ; tout ce qui la contredit est faux, même si c'était écrit ailleurs.
+**Direction artistique.** La DA écrite par Michael (en tête de `riot clip brief <clip>`, et `direction_artistique` dans `riot shot show`) fait foi sur tout : dossier, sources, mémoire, propositions d'une autre IA. Lis-la avant chaque tâche ; tout ce qui la contredit est faux, même si c'était écrit ailleurs.
 
 ## Pour chaque plan
 
@@ -56,7 +56,9 @@ prime sur tes choix. Puis lis les prompts des plans voisins déjà faits
 (`riot clip show <clip>`) : même décor, même tenue et même lumière dans une
 même séquence, sauf si le découpage dit le contraire.
 
-Si `riot gen` refuse pour budget, arrête-toi et signale-le dans ta réponse.
+Si `riot gen` refuse pour budget du clip, arrête-toi et signale-le dans ta réponse.
+Une réponse `pending` (image payante en attente de l'accord de Michael) est normale : ne relance pas, passe
+au plan suivant. Les brouillons gratuits (Cloudflare, Hugging Face) attendent aussi son go. Aucune image chez Google.
 Réponds avec la liste des plans lancés et une ligne par plan sur tes choix.
 
 

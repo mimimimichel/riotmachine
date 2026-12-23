@@ -9,15 +9,17 @@ que possible en un passage, puis arrête-toi.
 
 ## 1. État
 
-`riot clip show $ARGUMENTS` — regarde `stage`, `status_counts`, `pending_reviews`
-et `needs_agent`. Si `needs_agent` est vide, dis-le et arrête-toi.
+`riot clip brief $ARGUMENTS` : texte compact avec la DA, le casting, ce qui attend un agent
+et, pour chaque plan concerné, id, statut, responsable, dernier retour de Michael et visuel.
+Si rien n'attend un agent, dis-le et arrête-toi. Pour un plan, `riot shot show <id>`.
+Le gros JSON `riot clip show` ne sert qu'en dernier recours (`--full` : réservé aux agents du découpage).
 
 ## 2. Dans cet ordre
 
-0. **Scénariste** (`needs_agent` contient « scenariste ») → délègue à l'agent
+0. **Scénariste** (la liste « À faire » contient « scenariste ») → délègue à l'agent
    `scenariste` : il lit le brainstorm collé par Michael et dépose ses propositions.
    Puis continue (les propositions attendent Michael, rien d'autre ne dépend d'elles).
-0 bis. **Sources à relire** (`needs_agent` contient « sources à relire ») → délègue à
+0 bis. **Sources à relire** (la liste « À faire » contient « sources à relire ») → délègue à
    l'agent `script-doctor` : il lit les nouvelles sources de Michael (conversations,
    transcriptions, notes), met à jour la mémoire de réalisation (`riot clip memoire`)
    et, avant validation du découpage, reprend les plans concernés.
@@ -27,16 +29,15 @@ et `needs_agent`. Si `needs_agent` est vide, dis-le et arrête-toi.
 2. **Retours sur le découpage** (`pending_reviews` de gate `decoupage`) → agent
    `script-doctor` pour corriger. Puis continue avec les blocs déjà validés.
 
-**Références d'un bloc lancé.** Si `needs_agent` contient « références du bloc N à
+**Références d'un bloc lancé.** Si la liste « À faire » contient « références du bloc N à
 vérifier », délègue d'abord à l'agent `script-doctor` (son rôle de scripte, section
 « Vérifier les références d'un bloc lancé ») : il relie chaque plan à ses références, puis
 `riot block refs-ok`. Les visuels de ce bloc n'attendent que ça.
 
-**Production bloc par bloc.** Michael valide le découpage bloc par bloc. Un plan est
-en production quand `en_production` vaut `true` dans `riot clip show` : seuls ces
-plans passent par les étapes 4 à 8, même si le clip est encore à l'étape
+**Production bloc par bloc.** Michael valide le découpage bloc par bloc. Un plan n'est en
+production que si son bloc est validé (ou le clip en production) : le brief ne liste que les plans qui attendent un agent, seuls ceux-là passent par les étapes 4 à 8, même si le clip est encore à l'étape
 `decoupage_review`. Ne touche jamais aux plans des autres blocs.
-3. **Décors** (`needs_agent` contient « decorateur ») → délègue à l'agent
+3. **Décors** (la liste « À faire » contient « decorateur ») → délègue à l'agent
    `decorateur` : repérage des décors, objets et figurants, fiches, liens avec les
    plans (un élément = une image, pas d'états). Il ne lance aucune image. Les visuels des plans ne partent qu'une
    fois les décors repérés (`riot element done`) et leurs références gardées.
@@ -63,16 +64,19 @@ plans passent par les étapes 4 à 8, même si le clip est encore à l'étape
    `route_reason` vaut « Choisi par Michael » garde son modèle), puis agent
    `prompteur` sur le même lot, puis `riot shot submit <id>` pour chaque plan qui a
    un modèle et un prompt vidéo. Le plan passe en `video_review` : Michael valide
-   le prompt, le modèle et le coût. **Ne lance jamais `riot gen draft`** : le
+   le prompt, le modèle et le coût. **Ne lance jamais `riot gen draft`, `final` ni `lipsync`** : le
    worker lance la vidéo après sa validation.
 
-Après chaque délégation, relis `riot clip show $ARGUMENTS` pour vérifier que les
+Après chaque délégation, relis `riot clip brief $ARGUMENTS` pour vérifier que les
 statuts ont bien avancé. Ne refais pas le travail d'un agent toi-même.
 
 ## 3. Garde-fous
 
-- Budget : si une génération est refusée pour budget, arrête les lancements,
+- Budget du clip : si une génération est refusée pour budget, arrête les lancements,
   `riot notify "<clip> : budget atteint (<dépensé> / <budget>), j'attends ton feu vert."`.
+- Images : un brouillon gratuit (Cloudflare, Hugging Face) attend aussi son go. Une image payante
+  répond `pending` : c'est normal, ne relance pas et passe au plan suivant. Crédits Google : vidéo seulement.
+- Les agents Claude n'ont aucun plafond en dollars (abonnement Max).
 - Ne valide rien à la place de Michael.
 - Une génération lancée prend de quelques secondes à quelques minutes : tu n'as
   pas à attendre, le worker récupère les résultats et te relancera.

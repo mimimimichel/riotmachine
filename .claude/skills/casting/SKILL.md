@@ -37,13 +37,15 @@ Michael choisit dans la régie.
 À la main (`/casting <slug>` dans Claude Code), sans pack demandé : fais le point
 avec Michael sur l'étape où en est le personnage et dis-lui quoi faire dans la régie.
 
-## Accord de Michael avant toute image (depuis le 29/10/2026)
+## Accord de Michael avant une image payante
 
-`riot character gen` ne génère plus directement : la commande enregistre une
-demande de dépense (réponse `"status": "pending"`, avec le coût estimé). Michael
-l'accorde dans la régie, puis le worker lance l'image. C'est normal : écris toutes
-les demandes du pack, puis termine par `riot character pack-done`. Ne relance pas
-une demande en attente ; une demande refusée ne se repropose qu'avec un prompt changé.
+Un brouillon gratuit (Cloudflare, Hugging Face) attend aussi son go. Une image payante
+n'est pas générée directement : `riot character gen` enregistre une demande de dépense
+(réponse `"status": "pending"`, avec le coût estimé). Michael l'accorde dans la régie, puis le
+worker lance l'image. C'est normal : écris toutes les demandes du pack, puis termine par
+`riot character pack-done`. Ne relance pas une demande en attente et passe à autre chose ; une
+demande refusée ne se repropose qu'avec un prompt changé. Les crédits Google servent à la vidéo
+seulement, jamais à une image. Les agents Claude n'ont aucun plafond en dollars.
 
 Tout ce qui est réussi pour un personnage hors du pack (tests concluants, vidéos
 d'essai, bonnes images) se range dans `studio/characters/<slug>/v<N>/essais/`, avec

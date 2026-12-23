@@ -82,6 +82,39 @@ def cmd_clip_show(a) -> None:
     out(production.clip_snapshot(_conn(), a.clip, compact=not a.full))
 
 
+def clip_brief_text(conn, slug: str) -> str:
+    """Contexte compact d'un clip pour les agents : DA, casting, plans qui attendent un agent."""
+    clip = db.get_clip(conn, slug)
+    lines = [f"Clip {slug} | étape {clip['stage']} | format {clip.get('aspect_ratio') or '?'}",
+             "DA de Michael (fait foi) : " + ((clip.get("da") or "").strip() or "(aucune)"),
+             "Casting : " + (", ".join(f"{c['name']} (@{c['character_slug']} v{c['version']})"
+                                       for c in db.casting_for_clip(conn, slug)) or "(aucun)")]
+    reasons = production.needs_agent(conn, slug)["reasons"]
+    lines.append("À faire par les agents : " + (" | ".join(reasons) if reasons else "rien"))
+    shots = db.rows(conn.execute("SELECT * FROM shots WHERE clip_slug=? AND deleted_at IS NULL ORDER BY num",
+                                 (slug,)).fetchall())
+    n = 0
+    for sh in shots:
+        owner = production.shot_owner(conn, sh, production.shot_waiting(conn, sh))
+        if not str(owner["who"]).startswith("agent:"):
+            continue
+        n += 1
+        mich = next((x["text"] for x in db.shot_notes(conn, sh["id"], limit=50) if x["author"] == "michael"), None)
+        visual = db.latest_asset(conn, sh["id"], "image_hd") or db.latest_asset(conn, sh["id"], "image")
+        lines.append(f"- id {sh['id']} | plan {sh['num']} | {sh['status']} | {owner['name']}"
+                     + (f" ({owner['why']})" if owner["why"] else "")
+                     + f" | Michael : {' '.join(mich.split())[:300] if mich else '(rien)'}"
+                     + f" | visuel : {(visual or {}).get('path') or '(aucun)'}")
+    if not n:
+        lines.append("Aucun plan n'attend un agent.")
+    lines.append("Détail d'un plan : riot shot show <id>")
+    return "\n".join(lines)
+
+
+def cmd_clip_brief(a) -> None:
+    print(clip_brief_text(_conn(), a.clip))
+
+
 def cmd_clip_memoire(a) -> None:
     conn = _conn()
     if a.file:
@@ -482,6 +515,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("clip")
     sp.add_argument("--full", action="store_true", help="Inclure toutes les versions et retours")
     sp.set_defaults(func=cmd_clip_show)
+    sp = clip.add_parser("brief", help="Contexte compact : DA, casting, plans qui attendent un agent (texte)")
+    sp.add_argument("clip")
+    sp.set_defaults(func=cmd_clip_brief)
     sp = clip.add_parser("stage", help="Change l'étape d'un clip")
     sp.add_argument("clip")
     sp.add_argument("stage", choices=db.CLIP_STAGES)

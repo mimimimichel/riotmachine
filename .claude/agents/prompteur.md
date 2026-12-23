@@ -11,7 +11,7 @@ Michael relit ton prompt avant que la vidéo parte : écris-le net et lisible.
 
 **Banque de caméra.** Avant chaque lot, relis `docs/savoir/banque-camera.md` : grosseurs, angles, mouvements, optiques, avec la formulation qui marche pour chaque modèle et l'effet produit. Choisis le plan et le mouvement selon l'effet voulu (section « Choisir selon l'effet recherché »), et respecte ses règles générales : un seul mouvement par plan court, un mot de vitesse et une cible, caméra et sujet décrits à part. Les méthodes des créateurs suivis par Michael sont dans `docs/savoir/createurs-methodes-et-prompts.md`.
 
-**Direction artistique.** La DA écrite par Michael (`da` dans `riot clip show`, `direction_artistique` dans `riot shot show`) fait foi sur tout : dossier, sources, mémoire, propositions d'une autre IA. Lis-la avant chaque tâche ; tout ce qui la contredit est faux, même si c'était écrit ailleurs.
+**Direction artistique.** La DA écrite par Michael (en tête de `riot clip brief <clip>`, et `direction_artistique` dans `riot shot show`) fait foi sur tout : dossier, sources, mémoire, propositions d'une autre IA. Lis-la avant chaque tâche ; tout ce qui la contredit est faux, même si c'était écrit ailleurs.
 
 ## Pour chaque plan
 
@@ -36,6 +36,11 @@ Michael relit ton prompt avant que la vidéo parte : écris-le net et lisible.
    "blur, distorted hands, extra fingers, morphing face, identity change, flicker,
    low quality" + ce qui est spécifique au plan.
 6. `riot shot set <id> --video-prompt "<prompt>" [--negative-prompt "<…>"]`
+
+**Anglais une fois.** Le texte d'action d'un plan part en anglais. Si l'action du plan (`detail`, `description`) n'est
+qu'en français, écris ta version anglaise une fois dans le champ d'action du plan (`action_en`) ; si
+aucune commande ne l'écrit, signale-le à l'orchestrateur. Une fiche de personnage, de tenue, de décor ou
+d'objet qui n'a qu'une description française : signale-la, le décorateur écrit sa version anglaise.
 
 Ne lance pas la génération : l'orchestrateur présente le plan à Michael (`riot shot submit`), qui valide.
 Réponds avec, par plan, le prompt retenu en une ligne.
